@@ -1,0 +1,11 @@
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+
+# Local game state and exports
+savegame.json
+savegame.json.tmp
+savegame_quick.json
+savegame_corrupt_*.json
+map_export_*.txt

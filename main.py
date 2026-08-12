@@ -8,10 +8,82 @@ import argparse
 from datetime import datetime
 
 from rich.console import Console
+from rich.markup import escape as markup_escape
 from rich.panel import Panel
 from rich.text import Text
 
 console = Console()
+
+MAX_NAME_LENGTH = 32
+MAX_MAP_WIDTH = 200
+MAX_MAP_HEIGHT = 200
+_NAME_RE = re.compile(r"[^A-Za-z0-9 '\-_.]")
+
+
+def sanitize_name(name, fallback='Unnamed'):
+    """Reduce free-text names to a short, printable, markup-free string."""
+    if not isinstance(name, str):
+        return fallback
+    cleaned = _NAME_RE.sub('', name).strip()
+    cleaned = cleaned[:MAX_NAME_LENGTH]
+    return cleaned or fallback
+
+
+def safe_export_path(filename, base_dir=None):
+    """Resolve a user supplied export name to a plain .txt file inside base_dir."""
+    base_dir = os.path.realpath(base_dir or os.getcwd())
+    name = os.path.basename(str(filename).strip())
+    name = re.sub(r'[^A-Za-z0-9._-]', '_', name).lstrip('.')
+    if not name:
+        return None
+    if not name.lower().endswith('.txt'):
+        name += '.txt'
+    candidate = os.path.realpath(os.path.join(base_dir, name))
+    if os.path.dirname(candidate) != base_dir:
+        return None
+    return candidate
+
+
+def select_index(raw, length):
+    """Parse a 1-based menu selection, rejecting non-numeric and out-of-range values."""
+    try:
+        choice = int(str(raw).strip())
+    except (TypeError, ValueError):
+        return None
+    if 1 <= choice <= length:
+        return choice - 1
+    return None
+
+
+def coerce_int(value, default, minimum=None, maximum=None):
+    try:
+        result = int(value)
+    except (TypeError, ValueError):
+        return default
+    if minimum is not None:
+        result = max(minimum, result)
+    if maximum is not None:
+        result = min(maximum, result)
+    return result
+
+
+def coerce_list(value, default=None):
+    return value if isinstance(value, list) else (default if default is not None else [])
+
+
+def coerce_dict(value, default):
+    return value if isinstance(value, dict) else default
+
+
+def coerce_coord_set(value):
+    coords = set()
+    for item in coerce_list(value):
+        if isinstance(item, (list, tuple)) and len(item) == 2:
+            try:
+                coords.add((int(item[0]), int(item[1])))
+            except (TypeError, ValueError):
+                continue
+    return coords
 
 # Simple emoji padding: ensure emojis have a space before them when displayed
 _EMOJI_RE = re.compile(r'(?<!\s)([\U0001F300-\U0001F6FF\U0001F900-\U0001F9FF\u2600-\u27BF])')
@@ -404,43 +476,121 @@ class Game:
             self.save_game()
             return False
 
-        self.difficulty = payload.get('difficulty', 'normal')
+        if not isinstance(payload, dict):
+            self._backup_corrupt_save(None)
+            self.log_event("⚠️ Save file has an unexpected structure. Starting with a fresh default game state.")
+            self.save_game()
+            return False
+
+        self.difficulty = payload.get('difficulty') if payload.get('difficulty') in ('easy', 'normal', 'hard') else 'normal'
         self.difficulty_profile = self.get_difficulty_profile(self.difficulty)
-        self.gold = payload.get('gold', 0)
-        self.bought_lands = set(payload.get('bought_lands', []))
-        self.caravan_target_ai = payload.get('caravan_target_ai', 1)
-        self.turn = payload.get('turn', 1)
-        self.map_width = payload.get('map_width', 60)
-        self.map_height = payload.get('map_height', 30)
-        self.food = payload.get('food', 0)
-        self.wood = payload.get('wood', 0)
-        self.science = payload.get('science', 0)
-        self.happiness = payload.get('happiness', 0)
-        self.golden_age = payload.get('golden_age', 0)
-        self.unlocked_techs = payload.get('unlocked_techs', [])
-        self.peace_treaty = payload.get('peace_treaty', 0)
-        self.ai_civs = payload.get('ai_civs', self.ai_civs)
-        self.ai_stats = payload.get('ai_stats', self.ai_stats)
-        self.ai_relations = payload.get('ai_relations', self.ai_relations)
-        self.cities = payload.get('cities', [])
-        self.territory = {int(k): set(v) for k, v in payload.get('territory', {0: [], 1: [], 2: []}).items()}
-        self.improvements = payload.get('improvements', {})
-        self.roads = set(payload.get('roads', []))
-        self.fertile_tiles = set(payload.get('fertile_tiles', []))
-        self.units = payload.get('units', [])
-        self.barbarians = payload.get('barbarians', [])
-        self.camps = payload.get('camps', [])
-        self.grid = payload.get('grid', [])
-        self.discovered = set(payload.get('discovered', []))
-        self.messages = payload.get('messages', [])
-        self.quests = payload.get('quests', self.quests)
-        self.barbarians_defeated = payload.get('barbarians_defeated', 0)
-        self.achievements = payload.get('achievements', self.achievements)
-        self.autosave = payload.get('autosave', self.autosave)
-        self.seed = payload.get('seed', self.seed)
+        self.gold = coerce_int(payload.get('gold'), 0)
+        self.bought_lands = coerce_coord_set(payload.get('bought_lands'))
+        self.caravan_target_ai = coerce_int(payload.get('caravan_target_ai'), 1)
+        self.turn = coerce_int(payload.get('turn'), 1, minimum=1)
+        self.map_width = coerce_int(payload.get('map_width'), 60, minimum=1, maximum=MAX_MAP_WIDTH)
+        self.map_height = coerce_int(payload.get('map_height'), 30, minimum=1, maximum=MAX_MAP_HEIGHT)
+        self.food = coerce_int(payload.get('food'), 0)
+        self.wood = coerce_int(payload.get('wood'), 0)
+        self.science = coerce_int(payload.get('science'), 0)
+        self.happiness = coerce_int(payload.get('happiness'), 0, minimum=0, maximum=100)
+        self.golden_age = coerce_int(payload.get('golden_age'), 0, minimum=0)
+        self.unlocked_techs = [str(t) for t in coerce_list(payload.get('unlocked_techs'))]
+        self.peace_treaty = coerce_int(payload.get('peace_treaty'), 0, minimum=0)
+        self.ai_civs = self._load_ai_civs(payload.get('ai_civs'))
+        self.ai_stats = coerce_dict(payload.get('ai_stats'), self.ai_stats)
+        self.ai_relations = coerce_dict(payload.get('ai_relations'), self.ai_relations)
+        self.cities = self._load_entities(payload.get('cities'), name_field=True)
+        self.territory = self._load_territory(payload.get('territory'))
+        self.improvements = coerce_dict(payload.get('improvements'), {})
+        self.roads = coerce_coord_set(payload.get('roads'))
+        self.fertile_tiles = coerce_coord_set(payload.get('fertile_tiles'))
+        self.units = self._load_entities(payload.get('units'))
+        self.barbarians = self._load_entities(payload.get('barbarians'))
+        self.camps = self._load_entities(payload.get('camps'))
+        self.grid = self._load_grid(payload.get('grid'))
+        self.discovered = coerce_coord_set(payload.get('discovered'))
+        self.messages = [markup_escape(str(m)) for m in coerce_list(payload.get('messages'))][-6:]
+        self.quests = self._load_quests(payload.get('quests'))
+        self.barbarians_defeated = coerce_int(payload.get('barbarians_defeated'), 0, minimum=0)
+        self.achievements = coerce_dict(payload.get('achievements'), self.achievements)
+        self.autosave = bool(payload.get('autosave', self.autosave))
+        seed = payload.get('seed', self.seed)
+        self.seed = seed if seed is None else str(seed)
 
         self.log_event("🕹️ Save loaded from savegame.json")
         return True
+
+    # Save files are plain files on disk that anyone (or a crashed write) can alter,
+    # so every loaded structure is type checked and clamped to the current map bounds.
+    def _load_entities(self, raw, name_field=False):
+        entities = []
+        for item in coerce_list(raw):
+            if not isinstance(item, dict):
+                continue
+            entity = dict(item)
+            entity['x'] = coerce_int(entity.get('x'), 0, minimum=0, maximum=self.map_width - 1)
+            entity['y'] = coerce_int(entity.get('y'), 0, minimum=0, maximum=self.map_height - 1)
+            entity['faction'] = coerce_int(entity.get('faction'), 0, minimum=0)
+            entity['type'] = str(entity.get('type', 'Warrior'))
+            if name_field:
+                entity['name'] = sanitize_name(entity.get('name'), fallback='City')
+            entities.append(entity)
+        return entities
+
+    def _load_ai_civs(self, raw):
+        civs = coerce_dict(raw, None)
+        if civs is None:
+            return self.ai_civs
+        cleaned = {}
+        for key, info in civs.items():
+            if not isinstance(info, dict):
+                continue
+            faction = coerce_int(key, None)
+            if faction is None:
+                continue
+            entry = dict(info)
+            entry['name'] = sanitize_name(entry.get('name'), fallback=f'AI {faction}')
+            entry['personality'] = sanitize_name(entry.get('personality'), fallback='Neutral')
+            cleaned[faction] = entry
+        return cleaned or self.ai_civs
+
+    def _load_territory(self, raw):
+        territory = {0: set(), 1: set(), 2: set()}
+        for key, value in coerce_dict(raw, {}).items():
+            faction = coerce_int(key, None)
+            if faction is None:
+                continue
+            territory[faction] = coerce_coord_set(value)
+        return territory
+
+    def _load_grid(self, raw):
+        default_tile = '🌾'
+        grid = []
+        for row in coerce_list(raw):
+            row = [str(tile) for tile in coerce_list(row)]
+            row = row[:self.map_width]
+            row += [default_tile] * (self.map_width - len(row))
+            grid.append(row)
+        grid = grid[:self.map_height]
+        while len(grid) < self.map_height:
+            grid.append([default_tile] * self.map_width)
+        return grid
+
+    def _load_quests(self, raw):
+        quests = coerce_list(raw, None)
+        if not quests:
+            return self.quests
+        defaults = {q['id']: q for q in self.quests}
+        cleaned = []
+        for item in quests:
+            if not isinstance(item, dict) or item.get('id') not in defaults:
+                continue
+            quest = dict(defaults[item['id']])
+            quest['progress'] = coerce_int(item.get('progress'), 0, minimum=0)
+            quest['completed'] = bool(item.get('completed'))
+            cleaned.append(quest)
+        return cleaned or self.quests
 
     def quick_save(self):
         try:
@@ -463,7 +613,8 @@ class Game:
 
     # Log Event System: Maintain a rolling log of the last 6 messages
     def log_event(self, message):
-        self.messages.append(message)
+        # Messages can embed player supplied text, so never let them carry rich markup.
+        self.messages.append(markup_escape(str(message)))
         if len(self.messages) > 6:
             self.messages.pop(0)
 
@@ -527,9 +678,9 @@ class Game:
                 for dx in range(-1, 2):
                     nx, ny = city['x'] + dx, city['y'] + dy
                     if 0 <= nx < self.map_width and 0 <= ny < self.map_height:
-                        self.territory[fac].add((nx, ny))
+                        self.territory.setdefault(fac, set()).add((nx, ny))
         for x, y in self.bought_lands:
-            self.territory[0].add((x, y))
+            self.territory.setdefault(0, set()).add((x, y))
 
     # Map Generation: Create a randomized map with terrain, rivers, and camps
     def generate_map(self):
@@ -651,7 +802,7 @@ class Game:
         if abs(x - city['x']) + abs(y - city['y']) != 1:
             self.log_event("❌ You can only buy land next to a city.")
             return False
-        if (x, y) in self.bought_lands or (x, y) in self.territory[0]:
+        if (x, y) in self.bought_lands or (x, y) in self.territory.get(0, set()):
             self.log_event("❌ That land is already controlled by you.")
             return False
         if self.grid[y][x] in ['🟦', '🌊']:
@@ -699,14 +850,14 @@ class Game:
                 value = self.get_unit_sell_value(unit)
                 print(f"[{idx}] {unit['type']} at ({unit['x']}, {unit['y']}) - sells for {value} Gold")
 
-            try:
-                selection = int(input("Choose unit to sell: ").strip())
-                sale_unit = player_units[selection - 1]
-                if sale_unit not in self.units:
-                    self.log_event("❌ That unit is already gone.")
-                    continue
-            except (ValueError, IndexError):
+            index = select_index(input("Choose unit to sell: "), len(player_units))
+            if index is None:
                 self.log_event("❌ Invalid unit sale choice.")
+                continue
+
+            sale_unit = player_units[index]
+            if sale_unit not in self.units:
+                self.log_event("❌ That unit is already gone.")
                 continue
 
             self.sell_unit(sale_unit)
@@ -755,7 +906,7 @@ class Game:
         )
         header_text = pad_emoji(header_text)
         if self.unlocked_techs:
-            tech_str = ", ".join(self.unlocked_techs)
+            tech_str = markup_escape(", ".join(self.unlocked_techs))
             header_text += f"\n💡 [bold magenta]Techs:[/] {tech_str}"
             header_text = pad_emoji(header_text)
 
@@ -766,7 +917,7 @@ class Game:
             relation = self.ai_relations.get(ai_faction, {'trust': 50, 'war_ready': False})
             trust = relation.get('trust', 50)
             war_tag = "⚔️" if relation.get('war_ready') else "🤝"
-            ai_lines.append(f"{ai_info['name']} (AI {ai_faction}): {offer_text} | Trust {trust} {war_tag}")
+            ai_lines.append(f"{markup_escape(str(ai_info['name']))} (AI {ai_faction}): {markup_escape(offer_text)} | Trust {trust} {war_tag}")
         if ai_lines:
             header_text += f"\n🤖 [bold cyan]AI Civs:[/] " + " | ".join(ai_lines)
             header_text = pad_emoji(header_text)
@@ -824,11 +975,11 @@ class Game:
                 tile_str = pad_emoji(tile_str)
 
                 if (x, y) in self.discovered and tile_str != " ⬛":
-                    if (x, y) in self.territory[0]:
+                    if (x, y) in self.territory.get(0, set()):
                         map_text.append(tile_str, style="on green")
-                    elif (x, y) in self.territory[1]:
+                    elif (x, y) in self.territory.get(1, set()):
                         map_text.append(tile_str, style="on red")
-                    elif (x, y) in self.territory[2]:
+                    elif (x, y) in self.territory.get(2, set()):
                         map_text.append(tile_str, style="on magenta")
                     else:
                         map_text.append(tile_str)
@@ -846,7 +997,7 @@ class Game:
         quest_lines = []
         for quest in self.quests:
             status = "✅" if quest['completed'] else "⏳"
-            quest_lines.append(f"{status} {quest['title']}: {quest['progress']}/{quest['goal']}")
+            quest_lines.append(f"{status} {markup_escape(str(quest['title']))}: {quest['progress']}/{quest['goal']}")
         quest_panel = Panel("\n".join(quest_lines), title="[bold magenta]Quest Board[/]", border_style="magenta")
 
         console.print(header_panel)
@@ -1034,7 +1185,13 @@ class Game:
         console.print(Panel(stats, title="[bold white]Empire Summary[/]", border_style='blue'))
 
     def export_map(self, filename=None):
-        filename = filename or os.path.join(os.getcwd(), f"map_export_{datetime.now().strftime('%Y%m%d_%H%M%S')}.txt")
+        if filename is None:
+            filename = os.path.join(os.getcwd(), f"map_export_{datetime.now().strftime('%Y%m%d_%H%M%S')}.txt")
+        else:
+            filename = safe_export_path(filename)
+            if filename is None:
+                self.log_event("❌ Invalid export filename. Use a simple name without directories.")
+                return
         try:
             with open(filename, 'w', encoding='utf-8') as f:
                 f.write(f"PYTHON CIV MAP EXPORT - Turn {self.turn}\n")
@@ -1432,7 +1589,7 @@ class Game:
                             self.log_event("❌ Blocked by terrain or friendly city.")
                             
                     elif choice == 'F' and unit['type'] == 'Settler':
-                        city_name = input("Enter a name for your new city: ")
+                        city_name = sanitize_name(input("Enter a name for your new city: "), fallback=f"City {len(self.cities) + 1}")
                         self.cities.append({'faction': 0, 'name': city_name, 'x': unit['x'], 'y': unit['y'], 'hp': 20, 'max_hp': 20, 'walls': False})
                         self.units.remove(unit)
                         self.update_territory()
@@ -1615,12 +1772,11 @@ class Game:
                             print("\nSelect a city to buy land beside:")
                             for i, c in enumerate(player_cities):
                                 print(f"[{i+1}] {c['name']} ({c['x']}, {c['y']})")
-                            try:
-                                city_index = int(input("> ").strip()) - 1
-                                city = player_cities[city_index]
-                            except (ValueError, IndexError):
+                            city_index = select_index(input("> "), len(player_cities))
+                            if city_index is None:
                                 self.log_event("❌ Invalid city selection.")
                                 continue
+                            city = player_cities[city_index]
                         else:
                             city = player_cities[0]
 
@@ -1678,13 +1834,12 @@ class Game:
                             value = self.get_unit_sell_value(unit)
                             print(f"[{idx}] {unit['type']} at ({unit['x']}, {unit['y']}) sells for {value} Gold")
 
-                        try:
-                            selection = int(input("> ").strip()) - 1
-                            sale_unit = player_units[selection]
-                        except (ValueError, IndexError):
+                        selection = select_index(input("> "), len(player_units))
+                        if selection is None:
                             self.log_event("❌ Invalid unit sale choice.")
                             continue
 
+                        sale_unit = player_units[selection]
                         self.sell_unit(sale_unit)
                         self.enforce_negative_gold()
                     
@@ -1699,12 +1854,11 @@ class Game:
                             print("\nSelect City to Train in:")
                             for i, c in enumerate(avail_cities):
                                 print(f"[{i+1}] {c['name']} (Location: {c['x']}, {c['y']})")
-                            c_choice = input("> ")
-                            try:
-                                spawn = avail_cities[int(c_choice) - 1]
-                            except:
+                            spawn_index = select_index(input("> "), len(avail_cities))
+                            if spawn_index is None:
                                 self.log_event("❌ Invalid city selection.")
                                 continue
+                            spawn = avail_cities[spawn_index]
                         else:
                             spawn = avail_cities[0]
                             
@@ -1752,12 +1906,11 @@ class Game:
                             print("\nSelect City to Build in:")
                             for i, c in enumerate(player_cities):
                                 print(f"[{i+1}] {c['name']} (Walls: {'Yes' if c.get('walls') else 'No'}, Library: {'Yes' if c.get('library') else 'No'}, Lumber Yard: {'Yes' if c.get('lumber_yard') else 'No'}, Barracks: {'Yes' if c.get('barracks') else 'No'}, Harbor: {'Yes' if c.get('harbor') else 'No'})")
-                            c_choice = input("> ")
-                            try:
-                                cap = player_cities[int(c_choice) - 1]
-                            except:
+                            cap_index = select_index(input("> "), len(player_cities))
+                            if cap_index is None:
                                 self.log_event("❌ Invalid city selection.")
                                 continue
+                            cap = player_cities[cap_index]
                         else:
                             cap = player_cities[0]
 
