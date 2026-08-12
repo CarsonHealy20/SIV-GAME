@@ -13,6 +13,26 @@ from rich.text import Text
 
 console = Console()
 
+
+class GameExit(Exception):
+    """Raised when the session must end because input is no longer available."""
+
+
+def prompt(message=""):
+    """Read a line of input, converting stream/interrupt failures into GameExit."""
+    try:
+        return input(message)
+    except EOFError:
+        raise GameExit("Input stream closed.") from None
+    except KeyboardInterrupt:
+        raise GameExit("Interrupted by player.") from None
+
+
+def report_error(message):
+    """Surface an error to the player outside of the rolling event log."""
+    console.print(f"[bold red]{message}[/]")
+
+
 # Simple emoji padding: ensure emojis have a space before them when displayed
 _EMOJI_RE = re.compile(r'(?<!\s)([\U0001F300-\U0001F6FF\U0001F900-\U0001F9FF\u2600-\u27BF])')
 
@@ -39,7 +59,7 @@ class Game:
         if self.seed is not None:
             try:
                 seed_val = int(self.seed)
-            except Exception:
+            except (TypeError, ValueError):
                 seed_val = hash(self.seed) & 0xFFFFFFFF
             random.seed(seed_val)
         # Expanded Map Dimensions
@@ -216,7 +236,7 @@ class Game:
         ))
 
         while True:
-            raw_choice = input("Difficulty: ").strip().lower()
+            raw_choice = prompt("Difficulty: ").strip().lower()
             if raw_choice in difficulty_labels:
                 selection = difficulty_labels[raw_choice]
                 return selection
@@ -318,6 +338,65 @@ class Game:
         elif relation['trust'] > 55:
             relation['war_ready'] = False
 
+    def resolve_diplomacy(self, dip_choice):
+        if dip_choice == '4':
+            print("Choose an AI faction to negotiate with:")
+            for fid in self.ai_civs.keys():
+                print(f"[{fid}] {self.ai_civs[fid]['name']} - Trust {self.ai_relations.get(fid, {'trust': 50}).get('trust', 50)}")
+            try:
+                ai_choice = int(prompt("> ").strip())
+            except ValueError:
+                self.log_event("❌ Invalid faction selection.")
+                return False
+
+            if ai_choice not in self.ai_civs:
+                self.log_event(f"❌ Invalid AI faction selection. Choose from {list(self.ai_civs.keys())}.")
+                return False
+
+            self.update_ai_relations(ai_choice, 5)
+            if self.ai_civs[ai_choice].get('diplomacy_style') == 'trader':
+                self.gold += 5
+                self.log_event(f"🤝 {self.ai_civs[ai_choice]['name']} trades with you. +5 Gold")
+            else:
+                self.log_event(f"🤝 {self.ai_civs[ai_choice]['name']} listens to your terms.")
+            return True
+
+        if dip_choice == '1':
+            if self.food < 50:
+                self.log_event("❌ Not enough Food for a Peace Treaty. Needs 50 Food.")
+                return False
+            for ai_id in self.ai_relations:
+                self.update_ai_relations(ai_id, 2)
+            self.food -= 50
+            self.peace_treaty = 10
+            self.log_event("🕊️ Signed a 10-turn Peace Treaty with the AI!")
+            return True
+
+        if dip_choice == '2':
+            if self.wood < 30:
+                self.log_event("❌ Not enough Wood for that trade. Needs 30 Wood.")
+                return False
+            self.wood -= 30
+            self.food += 20
+            for ai_id in self.ai_civs.keys():
+                self.update_ai_relations(ai_id, 2)
+            self.log_event("🤝 Traded 30 Wood for 20 Food with the AI.")
+            return True
+
+        if dip_choice == '3':
+            if self.food < 30:
+                self.log_event("❌ Not enough Food for that trade. Needs 30 Food.")
+                return False
+            self.food -= 30
+            self.wood += 20
+            for ai_id in self.ai_civs.keys():
+                self.update_ai_relations(ai_id, 2)
+            self.log_event("🤝 Traded 30 Food for 20 Wood with the AI.")
+            return True
+
+        self.log_event("❌ Invalid diplomacy choice. Choose 1-4.")
+        return False
+
     def _backup_corrupt_save(self, exc):
         if not os.path.exists(self.save_path):
             return
@@ -327,8 +406,46 @@ class Game:
         try:
             shutil.copy2(self.save_path, backup_path)
             self.log_event(f"⚠️ Corrupt save copied to {os.path.basename(backup_path)} before recovery.")
-        except Exception as copy_error:
+        except OSError as copy_error:
             self.log_event(f"⚠️ Could not preserve corrupt save: {copy_error}")
+
+    @staticmethod
+    def _encode_tile_key(pos):
+        return f"{pos[0]},{pos[1]}"
+
+    @staticmethod
+    def _decode_tile_key(key):
+        x, y = str(key).split(',')
+        return (int(x), int(y))
+
+    @staticmethod
+    def select_index(raw, options):
+        """Return the option picked by a 1-based index, or None if the choice is invalid."""
+        try:
+            index = int(str(raw).strip())
+        except (TypeError, ValueError):
+            return None
+        if 1 <= index <= len(options):
+            return options[index - 1]
+        return None
+
+    @staticmethod
+    def _coords_to_set(raw, field):
+        """Convert a saved list of [x, y] pairs back into a set of tuples."""
+        coords = set()
+        for entry in raw:
+            if not isinstance(entry, (list, tuple)) or len(entry) != 2:
+                raise ValueError(f"{field} contains an invalid coordinate: {entry!r}")
+            coords.add((int(entry[0]), int(entry[1])))
+        return coords
+
+    def _write_recovery_save(self):
+        """Persist the current default state after a failed load, reporting failures."""
+        try:
+            self.save_game()
+        except OSError as exc:
+            report_error(f"Could not write a replacement save file: {exc}")
+            self.log_event(f"⚠️ Could not write a replacement save file: {exc}")
 
     def save_game(self):
         payload = {
@@ -352,7 +469,7 @@ class Game:
             'ai_relations': self.ai_relations,
             'cities': self.cities,
             'territory': {k: list(v) for k, v in self.territory.items()},
-            'improvements': self.improvements,
+            'improvements': {self._encode_tile_key(pos): name for pos, name in self.improvements.items()},
             'roads': list(self.roads),
             'fertile_tiles': list(self.fertile_tiles),
             'units': self.units,
@@ -376,12 +493,24 @@ class Game:
                 f.flush()
                 os.fsync(f.fileno())
             os.replace(tmp_path, self.save_path)
-        except Exception:
-            if os.path.exists(tmp_path):
+        except (OSError, TypeError, ValueError):
+            try:
                 os.remove(tmp_path)
+            except OSError:
+                pass
             raise
 
         self.log_event("💾 Game saved to savegame.json")
+
+    def save_current_game(self):
+        """Save on behalf of the player, reporting failures instead of crashing the game."""
+        try:
+            self.save_game()
+            return True
+        except (OSError, TypeError, ValueError) as exc:
+            self.log_event(f"⚠️ Save failed: {exc}")
+            report_error(f"Save failed ({type(exc).__name__}): {exc}. Your game is still running.")
+            return False
 
     def load_game(self):
         if not os.path.exists(self.save_path):
@@ -397,17 +526,59 @@ class Game:
                 f"⚠️ Save file is malformed at line {exc.lineno}, column {exc.colno}: {exc.msg}. "
                 "Starting with a fresh default game state."
             )
-            self.save_game()
+            self._write_recovery_save()
             return False
         except (OSError, UnicodeDecodeError) as exc:
             self.log_event(f"⚠️ Could not read save file: {exc}. Starting with a fresh default game state.")
-            self.save_game()
+            report_error(f"Could not read save file: {exc}")
+            self._write_recovery_save()
             return False
 
-        self.difficulty = payload.get('difficulty', 'normal')
+        if not isinstance(payload, dict):
+            self._backup_corrupt_save(None)
+            self.log_event("⚠️ Save file does not contain a game state. Starting with a fresh default game state.")
+            self._write_recovery_save()
+            return False
+
+        try:
+            self._apply_payload(payload)
+        except (AttributeError, KeyError, TypeError, ValueError) as exc:
+            self._backup_corrupt_save(exc)
+            self.log_event(f"⚠️ Save file is incompatible ({type(exc).__name__}: {exc}). Keeping the current game state.")
+            report_error(f"Save file is incompatible ({type(exc).__name__}: {exc}). The current game continues unchanged.")
+            return False
+
+        self.log_event("🕹️ Save loaded from savegame.json")
+        return True
+
+    def _apply_payload(self, payload):
+        """Parse a save payload, then commit it to the game state in one step.
+
+        Every field is decoded into a local first so that a malformed save cannot
+        leave the game half-loaded.
+        """
+        difficulty = payload.get('difficulty', 'normal')
+        territory = {
+            int(k): self._coords_to_set(v, 'territory')
+            for k, v in payload.get('territory', {}).items()
+        }
+        improvements = {
+            self._decode_tile_key(k): v
+            for k, v in payload.get('improvements', {}).items()
+        }
+        bought_lands = self._coords_to_set(payload.get('bought_lands', []), 'bought_lands')
+        roads = self._coords_to_set(payload.get('roads', []), 'roads')
+        fertile_tiles = self._coords_to_set(payload.get('fertile_tiles', []), 'fertile_tiles')
+        discovered = self._coords_to_set(payload.get('discovered', []), 'discovered')
+        grid = [list(row) for row in payload.get('grid', [])]
+        ai_civs = {int(k): v for k, v in payload.get('ai_civs', self.ai_civs).items()}
+        ai_stats = {int(k): v for k, v in payload.get('ai_stats', self.ai_stats).items()}
+        ai_relations = {int(k): v for k, v in payload.get('ai_relations', self.ai_relations).items()}
+
+        self.difficulty = difficulty
         self.difficulty_profile = self.get_difficulty_profile(self.difficulty)
         self.gold = payload.get('gold', 0)
-        self.bought_lands = set(payload.get('bought_lands', []))
+        self.bought_lands = bought_lands
         self.caravan_target_ai = payload.get('caravan_target_ai', 1)
         self.turn = payload.get('turn', 1)
         self.map_width = payload.get('map_width', 60)
@@ -419,28 +590,27 @@ class Game:
         self.golden_age = payload.get('golden_age', 0)
         self.unlocked_techs = payload.get('unlocked_techs', [])
         self.peace_treaty = payload.get('peace_treaty', 0)
-        self.ai_civs = payload.get('ai_civs', self.ai_civs)
-        self.ai_stats = payload.get('ai_stats', self.ai_stats)
-        self.ai_relations = payload.get('ai_relations', self.ai_relations)
+        self.ai_civs = ai_civs
+        self.ai_stats = ai_stats
+        self.ai_relations = ai_relations
         self.cities = payload.get('cities', [])
-        self.territory = {int(k): set(v) for k, v in payload.get('territory', {0: [], 1: [], 2: []}).items()}
-        self.improvements = payload.get('improvements', {})
-        self.roads = set(payload.get('roads', []))
-        self.fertile_tiles = set(payload.get('fertile_tiles', []))
+        self.territory = territory
+        self.improvements = improvements
+        self.roads = roads
+        self.fertile_tiles = fertile_tiles
         self.units = payload.get('units', [])
         self.barbarians = payload.get('barbarians', [])
         self.camps = payload.get('camps', [])
-        self.grid = payload.get('grid', [])
-        self.discovered = set(payload.get('discovered', []))
+        self.grid = grid
+        self.discovered = discovered
         self.messages = payload.get('messages', [])
         self.quests = payload.get('quests', self.quests)
         self.barbarians_defeated = payload.get('barbarians_defeated', 0)
         self.achievements = payload.get('achievements', self.achievements)
         self.autosave = payload.get('autosave', self.autosave)
         self.seed = payload.get('seed', self.seed)
-
-        self.log_event("🕹️ Save loaded from savegame.json")
-        return True
+        for faction in [0] + list(self.ai_civs.keys()):
+            self.territory.setdefault(faction, set())
 
     def quick_save(self):
         try:
@@ -448,8 +618,11 @@ class Game:
                 json.dump({'turn': self.turn, 'payload': 'quick', 'timestamp': datetime.now().isoformat()}, f)
             self.save_game()
             self.log_event("💾 Quick-saved game (and saved main save).")
-        except Exception as e:
+            return True
+        except (OSError, TypeError, ValueError) as e:
             self.log_event(f"⚠️ Quick-save failed: {e}")
+            report_error(f"Quick-save failed ({type(e).__name__}): {e}")
+            return False
 
     def quick_load(self):
         if not os.path.exists(self.quick_save_path):
@@ -520,14 +693,15 @@ class Game:
 
     # Update Territory: Calculate and store the territory controlled by each faction
     def update_territory(self):
-        self.territory = {0: set(), 1: set(), 2: set()}
+        self.territory = {faction: set() for faction in [0] + list(self.ai_civs.keys())}
         for city in self.cities:
             fac = city['faction']
+            owned = self.territory.setdefault(fac, set())
             for dy in range(-1, 2):
                 for dx in range(-1, 2):
                     nx, ny = city['x'] + dx, city['y'] + dy
                     if 0 <= nx < self.map_width and 0 <= ny < self.map_height:
-                        self.territory[fac].add((nx, ny))
+                        owned.add((nx, ny))
         for x, y in self.bought_lands:
             self.territory[0].add((x, y))
 
@@ -651,7 +825,7 @@ class Game:
         if abs(x - city['x']) + abs(y - city['y']) != 1:
             self.log_event("❌ You can only buy land next to a city.")
             return False
-        if (x, y) in self.bought_lands or (x, y) in self.territory[0]:
+        if (x, y) in self.bought_lands or (x, y) in self.territory.get(0, ()):
             self.log_event("❌ That land is already controlled by you.")
             return False
         if self.grid[y][x] in ['🟦', '🌊']:
@@ -699,14 +873,12 @@ class Game:
                 value = self.get_unit_sell_value(unit)
                 print(f"[{idx}] {unit['type']} at ({unit['x']}, {unit['y']}) - sells for {value} Gold")
 
-            try:
-                selection = int(input("Choose unit to sell: ").strip())
-                sale_unit = player_units[selection - 1]
-                if sale_unit not in self.units:
-                    self.log_event("❌ That unit is already gone.")
-                    continue
-            except (ValueError, IndexError):
-                self.log_event("❌ Invalid unit sale choice.")
+            sale_unit = self.select_index(prompt("Choose unit to sell: "), player_units)
+            if sale_unit is None:
+                self.log_event(f"❌ Invalid unit sale choice. Choose 1-{len(player_units)}.")
+                continue
+            if sale_unit not in self.units:
+                self.log_event("❌ That unit is already gone.")
                 continue
 
             self.sell_unit(sale_unit)
@@ -824,11 +996,11 @@ class Game:
                 tile_str = pad_emoji(tile_str)
 
                 if (x, y) in self.discovered and tile_str != " ⬛":
-                    if (x, y) in self.territory[0]:
+                    if (x, y) in self.territory.get(0, ()):
                         map_text.append(tile_str, style="on green")
-                    elif (x, y) in self.territory[1]:
+                    elif (x, y) in self.territory.get(1, ()):
                         map_text.append(tile_str, style="on red")
-                    elif (x, y) in self.territory[2]:
+                    elif (x, y) in self.territory.get(2, ()):
                         map_text.append(tile_str, style="on magenta")
                     else:
                         map_text.append(tile_str)
@@ -1048,8 +1220,11 @@ class Game:
                 for u in self.units:
                     f.write(f"- {u['type']} (F:{u['faction']}) at ({u['x']},{u['y']}) HP:{u.get('hp')}/{u.get('max_hp')} LVL:{u.get('level',1)} XP:{u.get('xp',0)}\n")
             self.log_event(f"🗺️ Map exported to {os.path.basename(filename)}")
-        except Exception as e:
+            return True
+        except (OSError, IndexError, KeyError) as e:
             self.log_event(f"⚠️ Map export failed: {e}")
+            report_error(f"Map export failed ({type(e).__name__}): {e}")
+            return False
 
     def check_achievements(self):
         # First city
@@ -1344,9 +1519,12 @@ class Game:
                 border_style="cyan"
             ))
             while True:
-                startup_choice = input("Start: ").strip().upper()
+                startup_choice = prompt("Start: ").strip().upper()
                 if startup_choice in ['L', 'LOAD']:
-                    self.load_game()
+                    if not self.load_game():
+                        report_error("The save could not be loaded. Starting a new campaign instead.")
+                        self.difficulty = self.choose_difficulty()
+                        self.difficulty_profile = self.get_difficulty_profile(self.difficulty)
                     break
                 if startup_choice in ['N', 'NEW']:
                     self.difficulty = self.choose_difficulty()
@@ -1410,7 +1588,7 @@ class Game:
                     cmd_text = pad_emoji(cmd_text)
                     console.print(Panel(cmd_text, border_style="bright_blue", title=pad_emoji("[bold white]Unit Controls[/]")))
                     
-                    choice = input("> ").upper()
+                    choice = prompt("> ").upper()
                     
                     if choice in ['W', 'A', 'S', 'D']:
                         dx, dy = 0, 0
@@ -1432,7 +1610,7 @@ class Game:
                             self.log_event("❌ Blocked by terrain or friendly city.")
                             
                     elif choice == 'F' and unit['type'] == 'Settler':
-                        city_name = input("Enter a name for your new city: ")
+                        city_name = prompt("Enter a name for your new city: ")
                         self.cities.append({'faction': 0, 'name': city_name, 'x': unit['x'], 'y': unit['y'], 'hp': 20, 'max_hp': 20, 'walls': False})
                         self.units.remove(unit)
                         self.update_territory()
@@ -1451,7 +1629,7 @@ class Game:
                             self.log_event("❌ No friendly land unit to load here.")
                             
                     elif choice == 'U' and unit['type'] == 'Transport' and unit['cargo']:
-                        dir_choice = input("Unload which direction? (W/A/S/D): ").upper()
+                        dir_choice = prompt("Unload which direction? (W/A/S/D): ").upper()
                         dx, dy = 0, 0
                         if dir_choice == 'W': dy = -1
                         elif dir_choice == 'S': dy = 1
@@ -1579,7 +1757,7 @@ class Game:
                     )
                     emp_menu = pad_emoji(emp_menu)
                     console.print(Panel(emp_menu, border_style="magenta", title=pad_emoji("[bold white]End of Turn[/]")))
-                    choice = input("> ").upper()
+                    choice = prompt("> ").upper()
                     
                     if choice == 'E':
                         break
@@ -1588,7 +1766,7 @@ class Game:
                         self.display_quests()
 
                     elif choice == 'Y':
-                        self.save_game()
+                        self.save_current_game()
 
                     elif choice == 'O':
                         self.load_game()
@@ -1597,7 +1775,7 @@ class Game:
                         print("\nSelect which AI your Caravans should trade with:")
                         print("Available AI factions: " + " | ".join(f"[{f}] {self.ai_civs[f]['name']}" for f in self.ai_civs.keys()))
                         try:
-                            ai_choice = int(input("> ").strip())
+                            ai_choice = int(prompt("> ").strip())
                             if ai_choice in self.ai_civs.keys():
                                 self.caravan_target_ai = ai_choice
                                 self.log_event(f"🚚 Caravan route selected for AI faction {ai_choice}.")
@@ -1615,11 +1793,9 @@ class Game:
                             print("\nSelect a city to buy land beside:")
                             for i, c in enumerate(player_cities):
                                 print(f"[{i+1}] {c['name']} ({c['x']}, {c['y']})")
-                            try:
-                                city_index = int(input("> ").strip()) - 1
-                                city = player_cities[city_index]
-                            except (ValueError, IndexError):
-                                self.log_event("❌ Invalid city selection.")
+                            city = self.select_index(prompt("> "), player_cities)
+                            if city is None:
+                                self.log_event(f"❌ Invalid city selection. Choose 1-{len(player_cities)}.")
                                 continue
                         else:
                             city = player_cities[0]
@@ -1628,7 +1804,7 @@ class Game:
                         print(f"City {city['name']} is at ({city['x']}, {city['y']})")
                         print("Format: x y")
                         try:
-                            raw = input("> ").strip()
+                            raw = prompt("> ").strip()
                             parts = raw.split()
                             if len(parts) != 2:
                                 self.log_event("❌ Use two numbers: x y")
@@ -1653,7 +1829,7 @@ class Game:
                         print("\nEnter the exact square to sell:")
                         print("Format: x y")
                         try:
-                            raw = input("> ").strip()
+                            raw = prompt("> ").strip()
                             parts = raw.split()
                             if len(parts) != 2:
                                 self.log_event("❌ Use two numbers: x y")
@@ -1678,11 +1854,9 @@ class Game:
                             value = self.get_unit_sell_value(unit)
                             print(f"[{idx}] {unit['type']} at ({unit['x']}, {unit['y']}) sells for {value} Gold")
 
-                        try:
-                            selection = int(input("> ").strip()) - 1
-                            sale_unit = player_units[selection]
-                        except (ValueError, IndexError):
-                            self.log_event("❌ Invalid unit sale choice.")
+                        sale_unit = self.select_index(prompt("> "), player_units)
+                        if sale_unit is None:
+                            self.log_event(f"❌ Invalid unit sale choice. Choose 1-{len(player_units)}.")
                             continue
 
                         self.sell_unit(sale_unit)
@@ -1699,11 +1873,9 @@ class Game:
                             print("\nSelect City to Train in:")
                             for i, c in enumerate(avail_cities):
                                 print(f"[{i+1}] {c['name']} (Location: {c['x']}, {c['y']})")
-                            c_choice = input("> ")
-                            try:
-                                spawn = avail_cities[int(c_choice) - 1]
-                            except:
-                                self.log_event("❌ Invalid city selection.")
+                            spawn = self.select_index(prompt("> "), avail_cities)
+                            if spawn is None:
+                                self.log_event(f"❌ Invalid city selection. Choose 1-{len(avail_cities)}.")
                                 continue
                         else:
                             spawn = avail_cities[0]
@@ -1714,7 +1886,7 @@ class Game:
                         print("[5] Knight (45 Gold) [6] Warship (60 Gold)")
                         print("[8] Transport (55 Gold) [9] Caravan (30 Gold)")
                         
-                        train_choice = input("> ")
+                        train_choice = prompt("> ")
                         success = False
                         
                         unit_cost = {
@@ -1752,11 +1924,9 @@ class Game:
                             print("\nSelect City to Build in:")
                             for i, c in enumerate(player_cities):
                                 print(f"[{i+1}] {c['name']} (Walls: {'Yes' if c.get('walls') else 'No'}, Library: {'Yes' if c.get('library') else 'No'}, Lumber Yard: {'Yes' if c.get('lumber_yard') else 'No'}, Barracks: {'Yes' if c.get('barracks') else 'No'}, Harbor: {'Yes' if c.get('harbor') else 'No'})")
-                            c_choice = input("> ")
-                            try:
-                                cap = player_cities[int(c_choice) - 1]
-                            except:
-                                self.log_event("❌ Invalid city selection.")
+                            cap = self.select_index(prompt("> "), player_cities)
+                            if cap is None:
+                                self.log_event(f"❌ Invalid city selection. Choose 1-{len(player_cities)}.")
                                 continue
                         else:
                             cap = player_cities[0]
@@ -1767,7 +1937,7 @@ class Game:
                         print("[3] Lumber Yard (30 Wood) - +4 Wood each city production")
                         print("[4] Barracks (40 Gold) - stronger city defense and morale")
                         print("[5] Harbor (35 Wood, 25 Gold) - +3 Gold each city production")
-                        build_choice = input("> ")
+                        build_choice = prompt("> ")
 
                         if build_choice == '1':
                             if cap.get('walls'):
@@ -1835,7 +2005,7 @@ class Game:
                         if 'Horseback Riding' not in self.unlocked_techs: print("[6] Horseback Riding (80 🧪) - Unlocks Knight")
                         if 'Navigation' not in self.unlocked_techs: print("[7] Navigation (100 🧪) - Unlocks Warship & Transport")
                         
-                        tech_choice = input("> ")
+                        tech_choice = prompt("> ")
                         tech_map = {
                             '1': ('Exploration', 15), 
                             '2': ('Agriculture', 30), 
@@ -1863,7 +2033,8 @@ class Game:
                         print("[2] Trade Deal: Give 30 Wood to receive 20 Food")
                         print("[3] Trade Deal: Give 30 Food to receive 20 Wood")
                         print("[4] Visit an AI faction and boost trust (+5)")
-                        dip_choice = input("> ")
+                        self.resolve_diplomacy(prompt("> ").strip())
+
                     elif choice == 'K':
                         # Quick-save
                         self.quick_save()
@@ -1884,49 +2055,12 @@ class Game:
                     elif choice == 'X':
                         # Export map to file
                         print("Enter filename or press Enter for auto-name:")
-                        fname = input('> ').strip()
+                        fname = prompt('> ').strip()
                         self.export_map(fname or None)
 
-                        if dip_choice == '4':
-                            print("Choose an AI faction to negotiate with:")
-                            for fid in self.ai_civs.keys():
-                                print(f"[{fid}] {self.ai_civs[fid]['name']} - Trust {self.ai_relations.get(fid, {'trust':50}).get('trust', 50)}")
-                            try:
-                                ai_choice = int(input("> ").strip())
-                                if ai_choice in self.ai_civs:
-                                    self.update_ai_relations(ai_choice, 5)
-                                    if self.ai_civs[ai_choice].get('diplomacy_style') == 'trader':
-                                        self.gold += 5
-                                        self.log_event(f"🤝 {self.ai_civs[ai_choice]['name']} trades with you. +5 Gold")
-                                    else:
-                                        self.log_event(f"🤝 {self.ai_civs[ai_choice]['name']} listens to your terms.")
-                                else:
-                                    self.log_event("❌ Invalid AI faction selection.")
-                            except ValueError:
-                                self.log_event("❌ Invalid faction selection.")
+                    else:
+                        self.log_event(f"❌ Unknown command '{choice}'. Pick one of the listed options.")
 
-                        elif dip_choice == '1' and self.food >= 50:
-                            if self.ai_relations:
-                                for ai_id in self.ai_relations:
-                                    self.update_ai_relations(ai_id, 2)
-                            self.food -= 50
-                            self.peace_treaty = 10
-                            self.log_event("🕊️ Signed a 10-turn Peace Treaty with the AI!")
-                        elif dip_choice == '2' and self.wood >= 30:
-                            self.wood -= 30
-                            self.food += 20
-                            for ai_id in self.ai_civs.keys():
-                                self.update_ai_relations(ai_id, 2)
-                            self.log_event("🤝 Traded 30 Wood for 20 Food with the AI.")
-                        elif dip_choice == '3' and self.food >= 30:
-                            self.food -= 30
-                            self.wood += 20
-                            for ai_id in self.ai_civs.keys():
-                                self.update_ai_relations(ai_id, 2)
-                            self.log_event("🤝 Traded 30 Food for 20 Wood with the AI.")
-                        else:
-                            self.log_event("❌ Not enough resources to make that deal.")
-            
             self.turn += 1
             self.city_production()
             self.trigger_world_event()
@@ -1940,11 +2074,17 @@ class Game:
             if self.autosave:
                 try:
                     self.save_game()
-                except Exception:
-                    self.log_event("⚠️ Autosave failed.")
+                except (OSError, TypeError, ValueError) as exc:
+                    self.autosave = False
+                    self.log_event(f"⚠️ Autosave failed ({type(exc).__name__}: {exc}). Autosave disabled.")
+                    report_error(f"Autosave failed ({type(exc).__name__}): {exc}. Autosave has been disabled.")
             self.check_victory()
 
 # Run Game
 if __name__ == "__main__":
     game = Game()
-    game.play()
+    try:
+        game.play()
+    except GameExit as exit_reason:
+        console.print(f"\n[bold yellow]Leaving Python Civ: {exit_reason}[/]")
+        sys.exit(0)
