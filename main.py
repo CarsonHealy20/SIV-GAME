@@ -1,25 +1,47 @@
 import random
 import sys
 import os
-import re
 import json
 import shutil
-import argparse
 from datetime import datetime
 
-from rich.console import Console
 from rich.panel import Panel
 from rich.text import Text
 
-console = Console()
-
-# Simple emoji padding: ensure emojis have a space before them when displayed
-_EMOJI_RE = re.compile(r'(?<!\s)([\U0001F300-\U0001F6FF\U0001F900-\U0001F9FF\u2600-\u27BF])')
-
-def pad_emoji(s: str) -> str:
-    if not isinstance(s, str):
-        return s
-    return _EMOJI_RE.sub(r' \1', s)
+from game_utils import (
+    CAMP_BLOCKED_TILES,
+    CITY_BUILDINGS,
+    DEFAULT_UNIT_COST,
+    DEFAULT_UNIT_STATS,
+    DIFFICULTY_PROFILES,
+    FOG_ICON,
+    MOUNTAIN_TILES,
+    ORTHOGONAL_DIRS,
+    ROAD_ICON,
+    ROUGH_TERRAIN,
+    TECHS,
+    TRADE_DEALS,
+    TRAINABLE_UNITS,
+    UNIT_COSTS,
+    UNIT_ICONS,
+    UNIT_STATS,
+    WATER_TILES,
+    console,
+    coord_map_from_json,
+    coord_map_to_json,
+    coords_from_json,
+    coords_to_json,
+    direction_from_key,
+    improvement_icon,
+    in_bounds,
+    iter_area,
+    pad_emoji,
+    prompt_coordinates,
+    random_direction,
+    roll_mineral,
+    select_from_list,
+    spend_moves,
+)
 
 class Game:
     def __init__(self, seed=None):
@@ -231,36 +253,32 @@ class Game:
             console.print("[bold red]Choose 1, 2, or 3.[/]")
 
     def get_difficulty_profile(self, difficulty):
-        profiles = {
-            'easy': {
-                'enemy_hp': 0.85,
-                'enemy_attack': 0.75,
-                'enemy_city_hp': 0.90,
-                'enemy_spawn_bonus': 0.80,
-                'barbarian_cap': 3,
-                'barbarian_attack': 0.75,
-                'barbarian_spawn_chance': 0.04
-            },
-            'normal': {
-                'enemy_hp': 1.00,
-                'enemy_attack': 1.00,
-                'enemy_city_hp': 1.00,
-                'enemy_spawn_bonus': 1.00,
-                'barbarian_cap': 5,
-                'barbarian_attack': 1.00,
-                'barbarian_spawn_chance': 0.06
-            },
-            'hard': {
-                'enemy_hp': 1.35,
-                'enemy_attack': 1.20,
-                'enemy_city_hp': 1.15,
-                'enemy_spawn_bonus': 1.20,
-                'barbarian_cap': 7,
-                'barbarian_attack': 1.20,
-                'barbarian_spawn_chance': 0.08
-            }
-        }
-        return profiles.get(difficulty, profiles['normal'])
+        return dict(DIFFICULTY_PROFILES.get(difficulty, DIFFICULTY_PROFILES['normal']))
+
+    # Resource Helpers: apply a {'gold': n, 'wood': n, ...} bundle to the treasury
+    def gain_resources(self, amounts):
+        for resource, amount in amounts.items():
+            setattr(self, resource, getattr(self, resource) + amount)
+
+    def can_afford(self, costs):
+        return all(getattr(self, resource) >= amount for resource, amount in costs.items())
+
+    def pay_resources(self, costs):
+        for resource, amount in costs.items():
+            setattr(self, resource, getattr(self, resource) - amount)
+
+    # Tile Helpers: keep map bounds and terrain classification in one place
+    def in_map(self, x, y):
+        return in_bounds(x, y, self.map_width, self.map_height)
+
+    def area(self, x, y, radius=1):
+        return iter_area(x, y, self.map_width, self.map_height, radius)
+
+    def terrain_at(self, x, y):
+        return self.grid[y][x]
+
+    def is_water(self, x, y):
+        return self.terrain_at(x, y) in WATER_TILES
 
     def check_quests(self):
         player_cities = [c for c in self.cities if c['faction'] == 0]
@@ -280,9 +298,11 @@ class Game:
 
             if quest['progress'] >= quest['goal']:
                 quest['completed'] = True
-                self.gold += quest.get('reward_gold', 0)
-                self.wood += quest.get('reward_wood', 0)
-                self.food += quest.get('reward_food', 0)
+                self.gain_resources({
+                    'gold': quest.get('reward_gold', 0),
+                    'wood': quest.get('reward_wood', 0),
+                    'food': quest.get('reward_food', 0)
+                })
                 self.log_event(f"✨ Quest complete: {quest['title']}! +{quest.get('reward_gold', 0)} Gold, +{quest.get('reward_wood', 0)} Wood, +{quest.get('reward_food', 0)} Food")
 
     def display_quests(self):
@@ -305,6 +325,22 @@ class Game:
             style = ai_info.get('diplomacy_style', 'balanced')
             lines.append(f"AI {ai_faction}: {ai_info['name']} ({ai_info.get('personality', 'Neutral')}) | Trust {trust} | Style {style}")
         return "\n".join(lines)
+
+    def adjust_all_relations(self, delta, factions=None):
+        for ai_faction in (self.ai_civs.keys() if factions is None else factions):
+            self.update_ai_relations(ai_faction, delta)
+
+    # Resource-for-resource swap with every AI, improving relations on success
+    def trade_with_ais(self, deal):
+        if not self.can_afford(deal['spend']):
+            self.log_event("❌ Not enough resources to make that deal.")
+            return False
+
+        self.pay_resources(deal['spend'])
+        self.gain_resources(deal['gain'])
+        self.adjust_all_relations(2)
+        self.log_event(deal['message'])
+        return True
 
     def update_ai_relations(self, ai_faction, delta):
         if ai_faction not in self.ai_relations:
@@ -335,7 +371,7 @@ class Game:
             'difficulty': self.difficulty,
             'difficulty_profile': self.difficulty_profile,
             'gold': self.gold,
-            'bought_lands': list(self.bought_lands),
+            'bought_lands': coords_to_json(self.bought_lands),
             'caravan_target_ai': self.caravan_target_ai,
             'turn': self.turn,
             'map_width': self.map_width,
@@ -351,15 +387,15 @@ class Game:
             'ai_stats': self.ai_stats,
             'ai_relations': self.ai_relations,
             'cities': self.cities,
-            'territory': {k: list(v) for k, v in self.territory.items()},
-            'improvements': self.improvements,
-            'roads': list(self.roads),
-            'fertile_tiles': list(self.fertile_tiles),
+            'territory': {k: coords_to_json(v) for k, v in self.territory.items()},
+            'improvements': coord_map_to_json(self.improvements),
+            'roads': coords_to_json(self.roads),
+            'fertile_tiles': coords_to_json(self.fertile_tiles),
             'units': self.units,
             'barbarians': self.barbarians,
             'camps': self.camps,
             'grid': self.grid,
-            'discovered': list(self.discovered),
+            'discovered': coords_to_json(self.discovered),
             'messages': self.messages,
             'quests': self.quests,
             'barbarians_defeated': getattr(self, 'barbarians_defeated', 0)
@@ -407,7 +443,7 @@ class Game:
         self.difficulty = payload.get('difficulty', 'normal')
         self.difficulty_profile = self.get_difficulty_profile(self.difficulty)
         self.gold = payload.get('gold', 0)
-        self.bought_lands = set(payload.get('bought_lands', []))
+        self.bought_lands = coords_from_json(payload.get('bought_lands'))
         self.caravan_target_ai = payload.get('caravan_target_ai', 1)
         self.turn = payload.get('turn', 1)
         self.map_width = payload.get('map_width', 60)
@@ -423,15 +459,17 @@ class Game:
         self.ai_stats = payload.get('ai_stats', self.ai_stats)
         self.ai_relations = payload.get('ai_relations', self.ai_relations)
         self.cities = payload.get('cities', [])
-        self.territory = {int(k): set(v) for k, v in payload.get('territory', {0: [], 1: [], 2: []}).items()}
-        self.improvements = payload.get('improvements', {})
-        self.roads = set(payload.get('roads', []))
-        self.fertile_tiles = set(payload.get('fertile_tiles', []))
+        self.territory = {0: set(), 1: set(), 2: set()}
+        for faction, tiles in payload.get('territory', {}).items():
+            self.territory[int(faction)] = coords_from_json(tiles)
+        self.improvements = coord_map_from_json(payload.get('improvements'))
+        self.roads = coords_from_json(payload.get('roads'))
+        self.fertile_tiles = coords_from_json(payload.get('fertile_tiles'))
         self.units = payload.get('units', [])
         self.barbarians = payload.get('barbarians', [])
         self.camps = payload.get('camps', [])
         self.grid = payload.get('grid', [])
-        self.discovered = set(payload.get('discovered', []))
+        self.discovered = coords_from_json(payload.get('discovered'))
         self.messages = payload.get('messages', [])
         self.quests = payload.get('quests', self.quests)
         self.barbarians_defeated = payload.get('barbarians_defeated', 0)
@@ -484,21 +522,7 @@ class Game:
 
     # Unit Creation: Define unit stats based on type
     def create_unit(self, faction, u_type, x, y):
-        # Define stats for each unit type: [HP, Attack, Movement Points]
-        stats = {
-            'Settler': [10, 0, 2],
-            'Worker': [10, 0, 2], 
-            'Warrior': [20, 10, 2],
-            'Scout': [15, 5, 3],
-            'Swordsman': [30, 15, 2],
-            'Knight': [25, 20, 3],
-            'Warship': [30, 20, 3],
-            'Transport': [30, 0, 4],
-            'Caravan': [18, 0, 2],
-            'Barbarian': [20, 8, 2]
-        }
-        # Default stats for unknown unit types
-        hp, atk, moves = stats.get(u_type, [10, 1, 1])
+        hp, atk, moves = UNIT_STATS.get(u_type, DEFAULT_UNIT_STATS)
         unit = {'faction': faction, 'type': u_type, 'x': x, 'y': y, 
             'hp': hp, 'max_hp': hp, 'atk': atk, 'moves': float(moves), 'cargo': None,
             'xp': 0, 'level': 1}
@@ -523,11 +547,8 @@ class Game:
         self.territory = {0: set(), 1: set(), 2: set()}
         for city in self.cities:
             fac = city['faction']
-            for dy in range(-1, 2):
-                for dx in range(-1, 2):
-                    nx, ny = city['x'] + dx, city['y'] + dy
-                    if 0 <= nx < self.map_width and 0 <= ny < self.map_height:
-                        self.territory[fac].add((nx, ny))
+            for nx, ny in self.area(city['x'], city['y']):
+                self.territory.setdefault(fac, set()).add((nx, ny))
         for x, y in self.bought_lands:
             self.territory[0].add((x, y))
 
@@ -568,11 +589,8 @@ class Game:
         # Place initial spawns for player and AI factions
         spawns = [(5, 5)] + list(self.ai_spawn_locations.values())
         for sx, sy in spawns:
-            for dy in range(-1, 2):
-                for dx in range(-1, 2):
-                    nx, ny = sx + dx, sy + dy
-                    if 0 <= nx < self.map_width and 0 <= ny < self.map_height:
-                        self.grid[ny][nx] = '🌾' if (dx, dy) == (0,0) else random.choice(['🌾', '🌲'])
+            for nx, ny in self.area(sx, sy):
+                self.grid[ny][nx] = '🌾' if (nx, ny) == (sx, sy) else random.choice(['🌾', '🌲'])
 
         # Place random camps on the map, avoiding player and AI starting zones
         placed_camps = 0
@@ -584,7 +602,7 @@ class Game:
             cx, cy = random.randint(2, self.map_width - 22), random.randint(2, self.map_height - 3)
 
             # Avoid placing camps on mountains, rivers, water, or horse tiles
-            if self.grid[cy][cx] in ['⛰️', '🌊', '🟦', '🐴']:
+            if self.terrain_at(cx, cy) in CAMP_BLOCKED_TILES:
                 continue
 
             # Ensure camps are not too close to player or AI starting positions
@@ -598,19 +616,7 @@ class Game:
 
     # Unit Economics: Define costs and sell values for units
     def get_unit_cost(self, unit_type):
-        unit_costs = {
-            'Settler': 20,
-            'Worker': 12,
-            'Warrior': 15,
-            'Scout': 25,
-            'Swordsman': 35,
-            'Knight': 45,
-            'Warship': 60,
-            'Transport': 55,
-            'Caravan': 30,
-            'Barbarian': 0
-        }
-        return unit_costs.get(unit_type, 10)
+        return UNIT_COSTS.get(unit_type, DEFAULT_UNIT_COST)
 
     # Unit Sell Value: Calculate the sell value of a unit, ensuring a minimum of 5 Gold
     def get_unit_sell_value(self, unit):
@@ -642,7 +648,7 @@ class Game:
 
     # Buy Land Next to City: Allow players to purchase adjacent land tiles, ensuring they are valid and not water
     def buy_land_next_to_city(self, city, x, y):
-        if not (0 <= x < self.map_width and 0 <= y < self.map_height):
+        if not self.in_map(x, y):
             self.log_event("❌ Land purchase out of bounds.")
             return False
         if (x, y) == (city['x'], city['y']):
@@ -654,7 +660,7 @@ class Game:
         if (x, y) in self.bought_lands or (x, y) in self.territory[0]:
             self.log_event("❌ That land is already controlled by you.")
             return False
-        if self.grid[y][x] in ['🟦', '🌊']:
+        if self.is_water(x, y):
             self.log_event("❌ You cannot buy water.")
             return False
 
@@ -671,7 +677,7 @@ class Game:
 
 
     def sell_land(self, x, y):
-        if not (0 <= x < self.map_width and 0 <= y < self.map_height):
+        if not self.in_map(x, y):
             self.log_event("❌ Land sale out of bounds.")
             return False
         if (x, y) not in self.bought_lands:
@@ -694,18 +700,14 @@ class Game:
                 return
 
             self.display_ui()
-            print("\nYour empire is in negative Gold. Sell a unit to pay your debt:")
-            for idx, unit in enumerate(player_units, start=1):
-                value = self.get_unit_sell_value(unit)
-                print(f"[{idx}] {unit['type']} at ({unit['x']}, {unit['y']}) - sells for {value} Gold")
-
-            try:
-                selection = int(input("Choose unit to sell: ").strip())
-                sale_unit = player_units[selection - 1]
-                if sale_unit not in self.units:
-                    self.log_event("❌ That unit is already gone.")
-                    continue
-            except (ValueError, IndexError):
+            sale_unit = select_from_list(
+                player_units,
+                self.describe_unit_sale,
+                header="Your empire is in negative Gold. Sell a unit to pay your debt:",
+                prompt="Choose unit to sell: ",
+                auto_select_single=False
+            )
+            if sale_unit is None:
                 self.log_event("❌ Invalid unit sale choice.")
                 continue
 
@@ -713,30 +715,56 @@ class Game:
 
     # Reveal Surroundings: Update the discovered tiles based on a radius around a target position
     def reveal_surroundings(self, target_x, target_y, radius=1):
-        for dy in range(-radius, radius + 1):
-            for dx in range(-radius, radius + 1):
-                nx, ny = target_x + dx, target_y + dy
-                if 0 <= nx < self.map_width and 0 <= ny < self.map_height:
-                    self.discovered.add((nx, ny))
+        for tile in self.area(target_x, target_y, radius):
+            self.discovered.add(tile)
 
     # Get Icon: Return the appropriate emoji icon for a given entity type
     def get_icon(self, entity):
-        if entity['type'] == 'City': return '🏙️'
-        if entity['type'] == 'Camp': return '⛺'
-        if entity['type'] == 'Barbarian': return '👹'
-        
-        icons = {
-            'Settler': ' 🧍',
-            'Worker': ' 👷',
-            'Warrior': ' ⚔️',
-            'Scout': ' 🐕',
-            'Swordsman': ' 🗡️',
-            'Knight': ' 🛡️',
-            'Warship': ' ⛵',
-            'Transport': ' 🛶',
-            'Caravan': ' 🚚'
-        }
-        return icons.get(entity['type'], '❓')
+        return UNIT_ICONS.get(entity['type'], '❓')
+
+    # Worker Construction: shared validation for every tile improvement
+    def build_improvement(self, unit, name, allowed_terrain, success_message):
+        pos = (unit['x'], unit['y'])
+        if pos in self.improvements:
+            self.log_event("❌ There is already an improvement here!")
+            return False
+        if allowed_terrain is not None and self.terrain_at(*pos) not in allowed_terrain:
+            self.log_event(f"❌ Cannot build a {name} here!")
+            return False
+
+        self.improvements[pos] = name
+        unit['moves'] = 0.0
+        self.log_event(success_message)
+        return True
+
+    # City Construction: purchase a structure from the CITY_BUILDINGS table
+    def build_city_structure(self, city, spec):
+        if city.get(spec['flag']):
+            self.log_event(f"❌ {spec['name']} already built here!")
+            return False
+        if not self.can_afford(spec['costs']):
+            self.log_event(spec['failure'])
+            return False
+
+        self.pay_resources(spec['costs'])
+        city[spec['flag']] = True
+        if spec.get('bonus_hp'):
+            city['max_hp'] += spec['bonus_hp']
+            city['hp'] += spec['bonus_hp']
+        self.log_event(spec['success'].format(city=city['name'], hp=city['hp'], max_hp=city['max_hp']))
+        return True
+
+    # Menu Labels: shared descriptions for the numbered selection menus
+    def describe_city(self, city):
+        return f"{city['name']} ({city['x']}, {city['y']})"
+
+    def describe_unit_sale(self, unit):
+        return f"{unit['type']} at ({unit['x']}, {unit['y']}) sells for {self.get_unit_sell_value(unit)} Gold"
+
+    def describe_city_structures(self, city):
+        built = ", ".join(f"{spec['name']}: {'Yes' if city.get(spec['flag']) else 'No'}"
+                          for spec in CITY_BUILDINGS.values())
+        return f"{city['name']} ({built})"
 
     # Display UI: Render the game state to the console using rich panels and text formatting
     def display_ui(self):
@@ -801,29 +829,22 @@ class Game:
                 if entity and ((x, y) in self.discovered or entity.get('faction') == 0):
                     tile_str = self.get_icon(entity)
                 elif (x, y) in self.discovered:
-                    imp = self.improvements.get((x, y))
-                    if imp == 'Farm': tile_str = ' 🚜'
-                    elif imp == 'Pasture': tile_str = ' 🏇'
-                    elif imp and 'Mine' in imp: tile_str = ' ⛏️'
-                    elif imp == 'Fort': tile_str = ' 🧱'
-                    elif imp == 'Market': tile_str = ' 🏬'
-                    elif imp == 'Harbor': tile_str = ' ⚓'
-                    elif imp == 'Lumber Yard': tile_str = ' 🪵'
-                    elif imp == 'Library': tile_str = ' 📚'
-                    elif imp == 'Barracks': tile_str = ' 🪖'
-                    elif imp == 'Ruins': tile_str = ' 🏚️'
-                    elif (x, y) in self.roads: tile_str = ' 🛤️'
+                    icon = improvement_icon(self.improvements.get((x, y)))
+                    if icon:
+                        tile_str = icon
+                    elif (x, y) in self.roads:
+                        tile_str = ROAD_ICON
                     else:
-                        tile_str = self.grid[y][x]
+                        tile_str = self.terrain_at(x, y)
                 else:
                     # The black square emoji for undiscovered fog of war
-                    tile_str = " ⬛"
+                    tile_str = FOG_ICON
                     
                 # Apply territory background colors to the emoji
                 # ensure the tile string has a leading space before any emoji
                 tile_str = pad_emoji(tile_str)
 
-                if (x, y) in self.discovered and tile_str != " ⬛":
+                if (x, y) in self.discovered and tile_str != FOG_ICON:
                     if (x, y) in self.territory[0]:
                         map_text.append(tile_str, style="on green")
                     elif (x, y) in self.territory[1]:
@@ -868,58 +889,64 @@ class Game:
                 self.wood -= 10
                 self.log_event("⚠️ Rebels raided your supply store. -10 Wood.")
 
+    # Ruin the 3x3 area around a disaster: enrich soil, wreck improvements, damage units
+    def ravage_area(self, cx, cy, damage, improvement_message, damage_message, death_message):
+        for nx, ny in self.area(cx, cy):
+            self.fertile_tiles.add((nx, ny))
+            if (nx, ny) in self.improvements and self.improvements[(nx, ny)] != 'Ruins':
+                self.improvements[(nx, ny)] = 'Ruins'
+                self.log_event(improvement_message.format(x=nx, y=ny))
+            if (nx, ny) in self.roads:
+                self.roads.remove((nx, ny))
+            for u in self.units[:]:
+                if u['x'] == nx and u['y'] == ny:
+                    u['hp'] -= damage
+                    self.log_event(damage_message.format(x=nx, y=ny, damage=damage))
+                    if u['hp'] <= 0:
+                        self.log_event(death_message)
+                        self.units.remove(u)
+
+    def tiles_matching(self, terrains):
+        return [(x, y) for y in range(self.map_height) for x in range(self.map_width)
+                if self.terrain_at(x, y) in terrains]
+
     def trigger_disasters(self):
         if random.random() < 0.10:
             disaster_type = random.choice(['volcano', 'flood'])
             
             if disaster_type == 'volcano':
-                mountains = [(x, y) for y in range(self.map_height) for x in range(self.map_width) if self.grid[y][x] in ['⛰️', '🌋']]
+                mountains = self.tiles_matching(MOUNTAIN_TILES)
                 if mountains:
                     vx, vy = random.choice(mountains)
                     self.grid[vy][vx] = ' 🌋'
                     self.log_event(f"🌋 VOLCANO ERUPTION at ({vx}, {vy})! Nearby soil enriched (+3 Food)!")
-                    
-                    for dy in range(-1, 2):
-                        for dx in range(-1, 2):
-                            nx, ny = vx + dx, vy + dy
-                            if 0 <= nx < self.map_width and 0 <= ny < self.map_height:
-                                self.fertile_tiles.add((nx, ny))
-                                if (nx, ny) in self.improvements and self.improvements[(nx, ny)] != 'Ruins':
-                                    self.improvements[(nx, ny)] = 'Ruins'
-                                    self.log_event(f"💥 Volcano destroyed an improvement at ({nx}, {ny})!")
-                                if (nx, ny) in self.roads:
-                                    self.roads.remove((nx, ny))
-                                for u in self.units[:]:
-                                    if u['x'] == nx and u['y'] == ny:
-                                        u['hp'] -= 12
-                                        self.log_event(f"💥 Unit at ({nx}, {ny}) took 12 lava damage!")
-                                        if u['hp'] <= 0:
-                                            self.log_event(f"💀 A unit perished in lava!")
-                                            self.units.remove(u)
-                                            
+                    self.ravage_area(
+                        vx, vy, 12,
+                        "💥 Volcano destroyed an improvement at ({x}, {y})!",
+                        "💥 Unit at ({x}, {y}) took {damage} lava damage!",
+                        "💀 A unit perished in lava!"
+                    )
+
             elif disaster_type == 'flood':
-                rivers = [(x, y) for y in range(self.map_height) for x in range(self.map_width) if self.grid[y][x] == '🌊']
+                rivers = self.tiles_matching(('🌊',))
                 if rivers:
                     rx, ry = random.choice(rivers)
                     self.log_event(f"🌊 FLOODING at ({rx}, {ry})! River banks overflowing with silt (+3 Food)!")
-                    
-                    for dy in range(-1, 2):
-                        for dx in range(-1, 2):
-                            nx, ny = rx + dx, ry + dy
-                            if 0 <= nx < self.map_width and 0 <= ny < self.map_height:
-                                self.fertile_tiles.add((nx, ny))
-                                if (nx, ny) in self.improvements and self.improvements[(nx, ny)] != 'Ruins':
-                                    self.improvements[(nx, ny)] = 'Ruins'
-                                    self.log_event(f"🌊 Flood washed away an improvement at ({nx}, {ny})!")
-                                if (nx, ny) in self.roads:
-                                    self.roads.remove((nx, ny))
-                                for u in self.units[:]:
-                                    if u['x'] == nx and u['y'] == ny:
-                                        u['hp'] -= 8
-                                        self.log_event(f"🌊 Unit at ({nx}, {ny}) took 8 flood damage!")
-                                        if u['hp'] <= 0:
-                                            self.log_event(f"💀 A unit was swept away in the flood!")
-                                            self.units.remove(u)
+                    self.ravage_area(
+                        rx, ry, 8,
+                        "🌊 Flood washed away an improvement at ({x}, {y})!",
+                        "🌊 Unit at ({x}, {y}) took {damage} flood damage!",
+                        "💀 A unit was swept away in the flood!"
+                    )
+
+    # Fort Defense: halve incoming damage when the defender stands on a Fort
+    def fort_adjusted_damage(self, attacker, target_x, target_y, announce=True):
+        damage = attacker['atk']
+        if self.improvements.get((target_x, target_y)) == 'Fort':
+            damage = max(1, damage // 2)
+            if announce:
+                self.log_event("🧱 Fort defenses reduced the incoming damage!")
+        return damage
 
     def resolve_combat(self, attacker, target_x, target_y):
         if attacker['atk'] == 0: return False 
@@ -961,11 +988,7 @@ class Game:
             if b['x'] == target_x and b['y'] == target_y:
                 if is_barb: return False
                 
-                atk_dmg = attacker['atk']
-                if self.improvements.get((target_x, target_y)) == 'Fort':
-                    atk_dmg = max(1, atk_dmg // 2)
-                    self.log_event("🧱 Fort defenses reduced incoming damage!")
-                
+                atk_dmg = self.fort_adjusted_damage(attacker, target_x, target_y)
                 b['hp'] -= atk_dmg
                 self.log_event(f"⚔️ {attacker['type']} dealt {atk_dmg} DMG to Barbarian! (HP: {b['hp']}/{b['max_hp']})")
                 if b['hp'] <= 0:
@@ -997,11 +1020,7 @@ class Game:
                      if attacker_faction == 0: self.log_event("❌ You cannot attack units while a Peace Treaty is active!")
                      return True
                      
-                atk_dmg = attacker['atk']
-                if self.improvements.get((target_x, target_y)) == 'Fort':
-                    atk_dmg = max(1, atk_dmg // 2)
-                    if not is_barb: self.log_event("🧱 Fort defenses halved the incoming damage!")
-                     
+                atk_dmg = self.fort_adjusted_damage(attacker, target_x, target_y, announce=not is_barb)
                 u['hp'] -= atk_dmg
                 if is_barb:
                     self.log_event(f"👹 Barbarian attacked a {u['type']} for {atk_dmg} DMG!")
@@ -1075,8 +1094,8 @@ class Game:
 
     def move_entity(self, entity, dx, dy):
         nx, ny = entity['x'] + dx, entity['y'] + dy
-        if 0 <= nx < self.map_width and 0 <= ny < self.map_height:
-            terrain = self.grid[ny][nx]
+        if self.in_map(nx, ny):
+            terrain = self.terrain_at(nx, ny)
             is_water_unit = entity.get('type') in ['Warship', 'Transport']
             
             if self.resolve_combat(entity, nx, ny):
@@ -1087,7 +1106,7 @@ class Game:
             
             is_city = any(c['x'] == nx and c['y'] == ny for c in self.cities)
             
-            if is_water_unit and terrain not in ['🟦', '🌊'] and not is_city:
+            if is_water_unit and terrain not in WATER_TILES and not is_city:
                 return 0 
             if not is_water_unit and terrain == '🟦' and not is_city:
                 return 0 
@@ -1098,7 +1117,7 @@ class Game:
             if (nx, ny) in self.roads:
                 cost = 0.5
             else:
-                cost = 2.0 if terrain in ['⛰️', '🌲', '🌋', '🌊', '🐴'] else 1.0
+                cost = 2.0 if terrain in ROUGH_TERRAIN else 1.0
                 
             if entity.get('faction') == 0 and entity['moves'] < cost:
                 return -1 
@@ -1148,9 +1167,7 @@ class Game:
 
                 move_cost = self.move_entity(unit, dx, dy)
                 if move_cost > 0:
-                    unit['moves'] -= move_cost
-                    if unit['moves'] < 0:
-                        unit['moves'] = 0.0
+                    spend_moves(unit, move_cost)
                     self.reveal_surroundings(unit['x'], unit['y'], 2)
                 else:
                     self.log_event(f"⚠️ Caravan cannot route toward {target_city['name']} this turn.")
@@ -1207,21 +1224,12 @@ class Game:
                         self.units.remove(unit)
                         self.update_territory()
                     else:
-                        dx, dy = random.choice([(0,1), (0,-1), (1,0), (-1,0)])
-                        self.move_entity(unit, dx, dy)
-                elif style == 'raider' and unit['type'] in ['Warrior', 'Settler']:
-                    dx, dy = random.choice([(0,1), (0,-1), (1,0), (-1,0)])
-                    if random.random() < 0.20:
-                        self.move_entity(unit, dx, dy)
-                    else:
-                        self.move_entity(unit, dx, dy)
+                        self.move_entity(unit, *random_direction())
                 elif style == 'trader' and unit['type'] == 'Warrior' and random.random() < 0.15:
                     self.log_event(f"🤝 {ai_info.get('name', f'AI {ai_faction}')} sends a trade patrol to patrol the border.")
-                    dx, dy = random.choice([(0,1), (0,-1), (1,0), (-1,0)])
-                    self.move_entity(unit, dx, dy)
+                    self.move_entity(unit, *random_direction())
                 else:
-                    dx, dy = random.choice([(0,1), (0,-1), (1,0), (-1,0)])
-                    self.move_entity(unit, dx, dy)
+                    self.move_entity(unit, *random_direction())
 
     def barbarian_turn(self):
         profile = self.difficulty_profile
@@ -1234,8 +1242,7 @@ class Game:
                     self.log_event("⚠️ A Barbarian emerged from a camp!")
                 
         for barb in self.barbarians[:]:
-            dx, dy = random.choice([(0,1), (0,-1), (1,0), (-1,0)])
-            self.move_entity(barb, dx, dy)
+            self.move_entity(barb, *random_direction())
 
     def city_production(self):
         player_cities = [c for c in self.cities if c['faction'] == 0]
@@ -1248,11 +1255,10 @@ class Game:
             if 'Masonry' in self.unlocked_techs: wood_yield += 2
             if 'Agriculture' in self.unlocked_techs: food_yield += 2
             
-            adjacents = [(0,1), (0,-1), (1,0), (-1,0)]
-            for dx, dy in adjacents:
+            for dx, dy in ORTHOGONAL_DIRS:
                 nx, ny = city['x'] + dx, city['y'] + dy
-                if 0 <= nx < self.map_width and 0 <= ny < self.map_height:
-                    terrain = self.grid[ny][nx]
+                if self.in_map(nx, ny):
+                    terrain = self.terrain_at(nx, ny)
                     if terrain == '🌲': wood_yield += 3
                     if terrain == '🌾': food_yield += 3
                     if terrain == '🌊': food_yield += 5 
@@ -1280,7 +1286,7 @@ class Game:
                         turn_happiness += 3
             
             coins_yield = 2
-            if any(self.improvements.get((city['x'] + dx, city['y'] + dy)) == 'Market' for dx, dy in adjacents):
+            if any(self.improvements.get((city['x'] + dx, city['y'] + dy)) == 'Market' for dx, dy in ORTHOGONAL_DIRS):
                 coins_yield += 3
 
             if self.golden_age > 0:
@@ -1382,7 +1388,7 @@ class Game:
                     
                     if unit['type'] == 'Settler': cmd_text += " | [bold white][F][/] Found City"
                     if unit['type'] == 'Worker':
-                        terrain = self.grid[unit['y']][unit['x']]
+                        terrain = self.terrain_at(unit['x'], unit['y'])
                         pos = (unit['x'], unit['y'])
                         imp = self.improvements.get(pos)
                         
@@ -1391,12 +1397,12 @@ class Game:
                         else:
                             if terrain == '🌾' and not imp: cmd_text += " | [bold white][B][/] Farm"
                             if terrain == '🐴' and not imp: cmd_text += " | [bold white][P][/] Pasture"
-                            if terrain in ['⛰️', '🌋'] and not imp: cmd_text += " | [bold white][B][/] Mine"
+                            if terrain in MOUNTAIN_TILES and not imp: cmd_text += " | [bold white][B][/] Mine"
                             if terrain in ['🌾', '⛰️', '🌲'] and not imp: cmd_text += " | [bold white][X][/] Fort"
                             if terrain in ['🌾', '🌲', '🐴'] and not imp: cmd_text += " | [bold white][M][/] Market"
                         
                         if terrain == '🌲': cmd_text += " | [bold white][C][/] Chop"
-                        if pos not in self.roads and terrain not in ['🟦', '🌊']: cmd_text += " | [bold white][R][/] Road"
+                        if pos not in self.roads and terrain not in WATER_TILES: cmd_text += " | [bold white][R][/] Road"
                     
                     # Transport controls
                     if unit['type'] == 'Transport':
@@ -1413,17 +1419,10 @@ class Game:
                     choice = input("> ").upper()
                     
                     if choice in ['W', 'A', 'S', 'D']:
-                        dx, dy = 0, 0
-                        if choice == 'W': dy = -1
-                        elif choice == 'S': dy = 1
-                        elif choice == 'A': dx = -1
-                        elif choice == 'D': dx = 1
-                        
+                        dx, dy = direction_from_key(choice)
                         move_cost = self.move_entity(unit, dx, dy)
                         if move_cost > 0:
-                            unit['moves'] -= move_cost
-                            if unit['moves'] < 0: unit['moves'] = 0.0
-                            
+                            spend_moves(unit, move_cost)
                             view_radius = 2 if unit['type'] in ['Scout', 'Warship', 'Transport'] else 1
                             self.reveal_surroundings(unit['x'], unit['y'], view_radius)
                         elif move_cost == -1:
@@ -1452,21 +1451,16 @@ class Game:
                             
                     elif choice == 'U' and unit['type'] == 'Transport' and unit['cargo']:
                         dir_choice = input("Unload which direction? (W/A/S/D): ").upper()
-                        dx, dy = 0, 0
-                        if dir_choice == 'W': dy = -1
-                        elif dir_choice == 'S': dy = 1
-                        elif dir_choice == 'A': dx = -1
-                        elif dir_choice == 'D': dx = 1
-                        
+                        dx, dy = direction_from_key(dir_choice)
                         nx, ny = unit['x'] + dx, unit['y'] + dy
-                        if 0 <= nx < self.map_width and 0 <= ny < self.map_height:
-                            if self.grid[ny][nx] not in ['🟦', '🌊']:
+                        if self.in_map(nx, ny):
+                            if not self.is_water(nx, ny):
                                 passenger = unit['cargo']
                                 passenger['x'] = nx
                                 passenger['y'] = ny
                                 self.units.append(passenger)
                                 unit['cargo'] = None
-                                unit['moves'] -= 1
+                                spend_moves(unit, 1)
                                 self.log_event(f"🏝️ Unloaded {passenger['type']} onto land!")
                             else:
                                 self.log_event("❌ Must unload onto a land tile.")
@@ -1475,12 +1469,10 @@ class Game:
                             
                     # Worker actions...
                     elif choice == 'C' and unit['type'] == 'Worker' and unit['moves'] >= 1:
-                        terrain = self.grid[unit['y']][unit['x']]
-                        if terrain == '🌲':
+                        if self.terrain_at(unit['x'], unit['y']) == '🌲':
                             self.grid[unit['y']][unit['x']] = '🌾'
                             self.wood += 20
-                            unit['moves'] -= 1
-                            if unit['moves'] < 0: unit['moves'] = 0.0
+                            spend_moves(unit, 1)
                             self.log_event("🪓 Forest chopped! +20 Wood added to stockpile.")
                         else:
                             self.log_event("❌ Not a forest tile!")
@@ -1491,72 +1483,40 @@ class Game:
                             self.log_event("❌ A road already exists here!")
                         else:
                             self.roads.add(pos)
-                            unit['moves'] -= 1
-                            if unit['moves'] < 0: unit['moves'] = 0.0
+                            spend_moves(unit, 1)
                             self.log_event("🛤️ Road built! Movement costs reduced.")
 
                     elif choice == 'X' and unit['type'] == 'Worker' and unit['moves'] >= 2:
-                        pos = (unit['x'], unit['y'])
-                        if pos in self.improvements:
-                            self.log_event("❌ There is already an improvement here!")
-                        else:
-                            self.improvements[pos] = 'Fort'
-                            unit['moves'] = 0.0
-                            self.log_event("🧱 Fort built! Stationed units will take 50% less damage.")
+                        self.build_improvement(unit, 'Fort', None,
+                                               "🧱 Fort built! Stationed units will take 50% less damage.")
                             
                     elif choice == 'E' and unit['type'] == 'Worker' and unit['moves'] >= 1:
                         pos = (unit['x'], unit['y'])
                         if self.improvements.get(pos) == 'Ruins':
                             del self.improvements[pos]
-                            unit['moves'] -= 1
-                            if unit['moves'] < 0: unit['moves'] = 0.0
+                            spend_moves(unit, 1)
                             self.log_event("🧹 Ruins cleared! The land is ready for new construction.")
                         else:
                             self.log_event("❌ No ruins to clean up here.")
 
                     elif choice == 'P' and unit['type'] == 'Worker' and unit['moves'] >= 2:
-                        terrain = self.grid[unit['y']][unit['x']]
-                        pos = (unit['x'], unit['y'])
-                        if pos in self.improvements:
-                            self.log_event("❌ There is already an improvement here!")
-                        elif terrain == '🐴':
-                            self.improvements[pos] = 'Pasture'
-                            unit['moves'] = 0.0
-                            self.log_event("🏇 Pasture built! (+3 Food, +2 Wood if near city)")
-                        else:
-                            self.log_event("❌ Cannot build a Pasture here!")
+                        self.build_improvement(unit, 'Pasture', ('🐴',),
+                                               "🏇 Pasture built! (+3 Food, +2 Wood if near city)")
                     
                     elif choice == 'M' and unit['type'] == 'Worker' and unit['moves'] >= 2:
-                        terrain = self.grid[unit['y']][unit['x']]
-                        pos = (unit['x'], unit['y'])
-                        if pos in self.improvements:
-                            self.log_event("❌ There is already an improvement here!")
-                        elif terrain in ['🌾', '🌲', '🐴']:
-                            self.improvements[pos] = 'Market'
-                            unit['moves'] = 0.0
-                            self.log_event("🏬 Market built! Cities adjacent to this Market earn extra Gold.")
-                        else:
-                            self.log_event("❌ Cannot build a Market here!")
+                        self.build_improvement(unit, 'Market', ('🌾', '🌲', '🐴'),
+                                               "🏬 Market built! Cities adjacent to this Market earn extra Gold.")
                     
                     elif choice == 'B' and unit['type'] == 'Worker' and unit['moves'] >= 2:
-                        terrain = self.grid[unit['y']][unit['x']]
-                        pos = (unit['x'], unit['y'])
-                        if pos in self.improvements:
-                            self.log_event("❌ There is already an improvement here!")
-                        elif terrain == '🌾':
-                            self.improvements[pos] = 'Farm'
-                            unit['moves'] = 0.0
-                            self.log_event("🚜 Farm built! (+2 Food if near city)")
-                        elif terrain in ['⛰️', '🌋']:
-                            roll = random.random()
-                            if roll < 0.60: mineral = "Coal 🪨"
-                            elif roll < 0.90: mineral = "Gold 🪙"
-                            else: mineral = "Diamond 💎"
-                                
+                        terrain = self.terrain_at(unit['x'], unit['y'])
+                        if terrain == '🌾':
+                            self.build_improvement(unit, 'Farm', ('🌾',),
+                                                   "🚜 Farm built! (+2 Food if near city)")
+                        elif terrain in MOUNTAIN_TILES:
+                            mineral = roll_mineral()
                             imp_name = f"Mine ({mineral})"
-                            self.improvements[pos] = imp_name
-                            unit['moves'] = 0.0
-                            self.log_event(f"⛏️ Struck {mineral}! ({imp_name} built)")
+                            self.build_improvement(unit, imp_name, MOUNTAIN_TILES,
+                                                   f"⛏️ Struck {mineral}! ({imp_name} built)")
                         else:
                             self.log_event("❌ Cannot build on this terrain!")
                     
@@ -1611,34 +1571,21 @@ class Game:
                             self.log_event("❌ You need a city before buying land.")
                             continue
 
-                        if len(player_cities) > 1:
-                            print("\nSelect a city to buy land beside:")
-                            for i, c in enumerate(player_cities):
-                                print(f"[{i+1}] {c['name']} ({c['x']}, {c['y']})")
-                            try:
-                                city_index = int(input("> ").strip()) - 1
-                                city = player_cities[city_index]
-                            except (ValueError, IndexError):
-                                self.log_event("❌ Invalid city selection.")
-                                continue
-                        else:
-                            city = player_cities[0]
+                        city = select_from_list(player_cities, self.describe_city,
+                                                header="Select a city to buy land beside:")
+                        if city is None:
+                            self.log_event("❌ Invalid city selection.")
+                            continue
 
                         print("\nEnter the exact square to buy next to your city:")
                         print(f"City {city['name']} is at ({city['x']}, {city['y']})")
                         print("Format: x y")
-                        try:
-                            raw = input("> ").strip()
-                            parts = raw.split()
-                            if len(parts) != 2:
-                                self.log_event("❌ Use two numbers: x y")
-                                continue
-                            x, y = int(parts[0]), int(parts[1])
-                        except (ValueError, IndexError):
-                            self.log_event("❌ Invalid coordinates.")
+                        coords = prompt_coordinates()
+                        if coords is None:
+                            self.log_event("❌ Invalid coordinates. Use two numbers: x y")
                             continue
 
-                        self.buy_land_next_to_city(city, x, y)
+                        self.buy_land_next_to_city(city, *coords)
                         self.enforce_negative_gold()
 
                     elif choice == 'V':
@@ -1652,18 +1599,12 @@ class Game:
 
                         print("\nEnter the exact square to sell:")
                         print("Format: x y")
-                        try:
-                            raw = input("> ").strip()
-                            parts = raw.split()
-                            if len(parts) != 2:
-                                self.log_event("❌ Use two numbers: x y")
-                                continue
-                            x, y = int(parts[0]), int(parts[1])
-                        except (ValueError, IndexError):
-                            self.log_event("❌ Invalid coordinates.")
+                        coords = prompt_coordinates()
+                        if coords is None:
+                            self.log_event("❌ Invalid coordinates. Use two numbers: x y")
                             continue
 
-                        self.sell_land(x, y)
+                        self.sell_land(*coords)
                         self.enforce_negative_gold()
 
                     elif choice == 'S':
@@ -1673,15 +1614,10 @@ class Game:
                             self.enforce_negative_gold()
                             continue
 
-                        print("\nSell one of your units:")
-                        for idx, unit in enumerate(player_units, start=1):
-                            value = self.get_unit_sell_value(unit)
-                            print(f"[{idx}] {unit['type']} at ({unit['x']}, {unit['y']}) sells for {value} Gold")
-
-                        try:
-                            selection = int(input("> ").strip()) - 1
-                            sale_unit = player_units[selection]
-                        except (ValueError, IndexError):
+                        sale_unit = select_from_list(player_units, self.describe_unit_sale,
+                                                     header="Sell one of your units:",
+                                                     auto_select_single=False)
+                        if sale_unit is None:
                             self.log_event("❌ Invalid unit sale choice.")
                             continue
 
@@ -1695,50 +1631,22 @@ class Game:
                             self.log_event("❌ All of your cities have already trained a unit this turn!")
                             continue
                             
-                        if len(avail_cities) > 1:
-                            print("\nSelect City to Train in:")
-                            for i, c in enumerate(avail_cities):
-                                print(f"[{i+1}] {c['name']} (Location: {c['x']}, {c['y']})")
-                            c_choice = input("> ")
-                            try:
-                                spawn = avail_cities[int(c_choice) - 1]
-                            except:
-                                self.log_event("❌ Invalid city selection.")
-                                continue
-                        else:
-                            spawn = avail_cities[0]
-                            
-                        print(f"\nTraining in {spawn['name']}:")
-                        print("[1] Settler (20 Gold) [2] Warrior (15 Gold) [7] Worker (12 Gold)")
-                        print("[3] Scout (25 Gold) [4] Swordsman (35 Gold)")
-                        print("[5] Knight (45 Gold) [6] Warship (60 Gold)")
-                        print("[8] Transport (55 Gold) [9] Caravan (30 Gold)")
-                        
-                        train_choice = input("> ")
-                        success = False
-                        
-                        unit_cost = {
-                            '1': ('Settler', 20),
-                            '2': ('Warrior', 15),
-                            '3': ('Scout', 25),
-                            '4': ('Swordsman', 35),
-                            '5': ('Knight', 45),
-                            '6': ('Warship', 60),
-                            '7': ('Worker', 12),
-                            '8': ('Transport', 55),
-                            '9': ('Caravan', 30)
-                        }
+                        spawn = select_from_list(avail_cities,
+                                                 lambda c: f"{c['name']} (Location: {c['x']}, {c['y']})",
+                                                 header="Select City to Train in:")
+                        if spawn is None:
+                            self.log_event("❌ Invalid city selection.")
+                            continue
 
-                        if train_choice in unit_cost:
-                            unit_name, cost = unit_cost[train_choice]
-                            if self.gold >= cost:
-                                self.gold -= cost
-                                self.units.append(self.create_unit(0, unit_name, spawn['x'], spawn['y']))
-                                success = True
-                                self.log_event(f"🏪 Bought {unit_name} in {spawn['name']} for {cost} Gold.")
-                            else:
-                                self.log_event(f"❌ Not enough Gold for {unit_name}. Needs {cost} Gold.")
+                        print(f"\nTraining in {spawn['name']}:")
+                        for option, unit_name in TRAINABLE_UNITS.items():
+                            print(f"[{option}] {unit_name} ({self.get_unit_cost(unit_name)} Gold)")
+
+                        train_choice = input("> ")
+                        if train_choice in TRAINABLE_UNITS:
+                            success = self.buy_unit(spawn, TRAINABLE_UNITS[train_choice])
                         else:
+                            success = False
                             self.log_event("❌ Invalid choice or insufficient resources.")
                             
                         if success:
@@ -1748,106 +1656,31 @@ class Game:
                             self.check_achievements()
                     
                     elif choice == 'B':
-                        if len(player_cities) > 1:
-                            print("\nSelect City to Build in:")
-                            for i, c in enumerate(player_cities):
-                                print(f"[{i+1}] {c['name']} (Walls: {'Yes' if c.get('walls') else 'No'}, Library: {'Yes' if c.get('library') else 'No'}, Lumber Yard: {'Yes' if c.get('lumber_yard') else 'No'}, Barracks: {'Yes' if c.get('barracks') else 'No'}, Harbor: {'Yes' if c.get('harbor') else 'No'})")
-                            c_choice = input("> ")
-                            try:
-                                cap = player_cities[int(c_choice) - 1]
-                            except:
-                                self.log_event("❌ Invalid city selection.")
-                                continue
-                        else:
-                            cap = player_cities[0]
+                        cap = select_from_list(player_cities, self.describe_city_structures,
+                                               header="Select City to Build in:")
+                        if cap is None:
+                            self.log_event("❌ Invalid city selection.")
+                            continue
 
                         print(f"\n--- Build Structures in {cap['name']} ---")
-                        print("[1] City Walls (50 Wood) - Adds +50 HP to the City")
-                        print("[2] Library (25 Science) - +2 Science each city production")
-                        print("[3] Lumber Yard (30 Wood) - +4 Wood each city production")
-                        print("[4] Barracks (40 Gold) - stronger city defense and morale")
-                        print("[5] Harbor (35 Wood, 25 Gold) - +3 Gold each city production")
+                        for option, spec in CITY_BUILDINGS.items():
+                            print(f"[{option}] {spec['label']}")
                         build_choice = input("> ")
 
-                        if build_choice == '1':
-                            if cap.get('walls'):
-                                self.log_event("❌ Walls already built here!")
-                            elif self.wood >= 50:
-                                self.wood -= 50
-                                cap['walls'] = True
-                                cap['max_hp'] += 50
-                                cap['hp'] += 50
-                                self.log_event(f"🧱 Walls built in {cap['name']}! (HP: {cap['hp']}/{cap['max_hp']})")
-                            else:
-                                self.log_event("❌ Not enough Wood for City Walls.")
-
-                        elif build_choice == '2':
-                            if cap.get('library'):
-                                self.log_event("❌ Library already built here!")
-                            elif self.science >= 25:
-                                self.science -= 25
-                                cap['library'] = True
-                                self.log_event(f"📚 Library built in {cap['name']}! +2 Science per city production.")
-                            else:
-                                self.log_event("❌ Not enough Science for a Library.")
-
-                        elif build_choice == '3':
-                            if cap.get('lumber_yard'):
-                                self.log_event("❌ Lumber Yard already built here!")
-                            elif self.wood >= 30:
-                                self.wood -= 30
-                                cap['lumber_yard'] = True
-                                self.log_event(f"🪵 Lumber Yard built in {cap['name']}! +4 Wood per production.")
-                            else:
-                                self.log_event("❌ Not enough Wood for a Lumber Yard.")
-
-                        elif build_choice == '4':
-                            if cap.get('barracks'):
-                                self.log_event("❌ Barracks already built here!")
-                            elif self.gold >= 40:
-                                self.gold -= 40
-                                cap['barracks'] = True
-                                self.log_event(f"🪖 Barracks built in {cap['name']}! City defense and morale improved.")
-                            else:
-                                self.log_event("❌ Not enough Gold for Barracks.")
-
-                        elif build_choice == '5':
-                            if cap.get('harbor'):
-                                self.log_event("❌ Harbor already built here!")
-                            elif self.wood >= 35 and self.gold >= 25:
-                                self.wood -= 35
-                                self.gold -= 25
-                                cap['harbor'] = True
-                                self.log_event(f"⚓ Harbor built in {cap['name']}! +3 Gold per city production.")
-                            else:
-                                self.log_event("❌ Not enough resources for a Harbor.")
-
+                        if build_choice in CITY_BUILDINGS:
+                            self.build_city_structure(cap, CITY_BUILDINGS[build_choice])
                         else:
                             self.log_event("❌ Invalid building choice.")
                             
                     elif choice == 'R':
                         print("\n--- Research Tree ---")
-                        if 'Exploration' not in self.unlocked_techs: print("[1] Exploration (15 🧪) - Unlocks Scout")
-                        if 'Agriculture' not in self.unlocked_techs: print("[2] Agriculture (30 🧪) - +2 City Food")
-                        if 'Masonry' not in self.unlocked_techs:     print("[3] Masonry (30 🧪) - +2 City Wood")
-                        if 'Mathematics' not in self.unlocked_techs: print("[4] Mathematics (50 🧪) - Cities generate +3 Science")
-                        if 'Bronze Working' not in self.unlocked_techs: print("[5] Bronze Working (60 🧪) - Unlocks Swordsman")
-                        if 'Horseback Riding' not in self.unlocked_techs: print("[6] Horseback Riding (80 🧪) - Unlocks Knight")
-                        if 'Navigation' not in self.unlocked_techs: print("[7] Navigation (100 🧪) - Unlocks Warship & Transport")
-                        
+                        for option, (tech_name, cost, description) in TECHS.items():
+                            if tech_name not in self.unlocked_techs:
+                                print(f"[{option}] {tech_name} ({cost} 🧪) - {description}")
+
                         tech_choice = input("> ")
-                        tech_map = {
-                            '1': ('Exploration', 15), 
-                            '2': ('Agriculture', 30), 
-                            '3': ('Masonry', 30), 
-                            '4': ('Mathematics', 50), 
-                            '5': ('Bronze Working', 60),
-                            '6': ('Horseback Riding', 80),
-                            '7': ('Navigation', 100)
-                        }
-                        
-                        if tech_choice in tech_map:
-                            tech_name, cost = tech_map[tech_choice]
+                        if tech_choice in TECHS:
+                            tech_name, cost, _ = TECHS[tech_choice]
                             if self.science >= cost and tech_name not in self.unlocked_techs:
                                 self.science -= cost
                                 self.unlocked_techs.append(tech_name)
@@ -1864,6 +1697,39 @@ class Game:
                         print("[3] Trade Deal: Give 30 Food to receive 20 Wood")
                         print("[4] Visit an AI faction and boost trust (+5)")
                         dip_choice = input("> ")
+
+                        deal = TRADE_DEALS.get(dip_choice)
+                        if dip_choice == '4':
+                            faction_ids = list(self.ai_civs.keys())
+                            print("Choose an AI faction to negotiate with:")
+                            for fid in faction_ids:
+                                print(f"[{fid}] {self.ai_civs[fid]['name']} - Trust {self.ai_relations.get(fid, {'trust':50}).get('trust', 50)}")
+                            try:
+                                ai_choice = int(input("> ").strip())
+                            except ValueError:
+                                self.log_event("❌ Invalid faction selection.")
+                                continue
+
+                            if ai_choice in self.ai_civs:
+                                self.update_ai_relations(ai_choice, 5)
+                                if self.ai_civs[ai_choice].get('diplomacy_style') == 'trader':
+                                    self.gold += 5
+                                    self.log_event(f"🤝 {self.ai_civs[ai_choice]['name']} trades with you. +5 Gold")
+                                else:
+                                    self.log_event(f"🤝 {self.ai_civs[ai_choice]['name']} listens to your terms.")
+                            else:
+                                self.log_event("❌ Invalid AI faction selection.")
+
+                        elif dip_choice == '1' and self.food >= 50:
+                            self.adjust_all_relations(2, self.ai_relations)
+                            self.pay_resources({'food': 50})
+                            self.peace_treaty = 10
+                            self.log_event("🕊️ Signed a 10-turn Peace Treaty with the AI!")
+                        elif deal:
+                            self.trade_with_ais(deal)
+                        else:
+                            self.log_event("❌ Not enough resources to make that deal.")
+
                     elif choice == 'K':
                         # Quick-save
                         self.quick_save()
@@ -1886,46 +1752,6 @@ class Game:
                         print("Enter filename or press Enter for auto-name:")
                         fname = input('> ').strip()
                         self.export_map(fname or None)
-
-                        if dip_choice == '4':
-                            print("Choose an AI faction to negotiate with:")
-                            for fid in self.ai_civs.keys():
-                                print(f"[{fid}] {self.ai_civs[fid]['name']} - Trust {self.ai_relations.get(fid, {'trust':50}).get('trust', 50)}")
-                            try:
-                                ai_choice = int(input("> ").strip())
-                                if ai_choice in self.ai_civs:
-                                    self.update_ai_relations(ai_choice, 5)
-                                    if self.ai_civs[ai_choice].get('diplomacy_style') == 'trader':
-                                        self.gold += 5
-                                        self.log_event(f"🤝 {self.ai_civs[ai_choice]['name']} trades with you. +5 Gold")
-                                    else:
-                                        self.log_event(f"🤝 {self.ai_civs[ai_choice]['name']} listens to your terms.")
-                                else:
-                                    self.log_event("❌ Invalid AI faction selection.")
-                            except ValueError:
-                                self.log_event("❌ Invalid faction selection.")
-
-                        elif dip_choice == '1' and self.food >= 50:
-                            if self.ai_relations:
-                                for ai_id in self.ai_relations:
-                                    self.update_ai_relations(ai_id, 2)
-                            self.food -= 50
-                            self.peace_treaty = 10
-                            self.log_event("🕊️ Signed a 10-turn Peace Treaty with the AI!")
-                        elif dip_choice == '2' and self.wood >= 30:
-                            self.wood -= 30
-                            self.food += 20
-                            for ai_id in self.ai_civs.keys():
-                                self.update_ai_relations(ai_id, 2)
-                            self.log_event("🤝 Traded 30 Wood for 20 Food with the AI.")
-                        elif dip_choice == '3' and self.food >= 30:
-                            self.food -= 30
-                            self.wood += 20
-                            for ai_id in self.ai_civs.keys():
-                                self.update_ai_relations(ai_id, 2)
-                            self.log_event("🤝 Traded 30 Food for 20 Wood with the AI.")
-                        else:
-                            self.log_event("❌ Not enough resources to make that deal.")
             
             self.turn += 1
             self.city_production()
